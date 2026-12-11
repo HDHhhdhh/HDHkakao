@@ -90,7 +90,7 @@ def test_persistent_prewrite_failure_is_bounded_and_every_unsent_row_is_resumabl
     assert run.records[30]["failure_stage"]=="direct_prewrite"
     assert run.records[30]["retry_transport"]=="direct"
     assert run.attempts==list(range(31))  # retries do not create another row attempt
-    assert run.clock.waits==[2.0,2.0,2.0]  # batch pause + two bounded recovery waits
+    assert run.clock.waits==[2.0,2.0]  # two bounded recovery waits
     assert journal.load_recovery(str(run.completed.run_id)).resumable_row_indexes==tuple(range(30,80))
     for bridge in created: bridge.close.assert_called_once()
 
@@ -379,7 +379,7 @@ def test_rotated_credentials_survive_network_failure_during_fresh_login(tmp_path
 
 
 @pytest.mark.skipif(shutil.which("node") is None,reason="Node required")
-@pytest.mark.parametrize("fail_after,expected_clients,expected_waits",[(999,1,[2.0,2.0]),(30,3,[2.0,2.0,2.0,2.0])])
+@pytest.mark.parametrize("fail_after,expected_clients,expected_waits",[(999,1,[]),(30,3,[2.0,2.0])])
 def test_real_python_node_bridge_finishes_80_rows_once_after_boundary_connection_drops(tmp_path,fail_after,expected_clients,expected_waits):
     sdk,trace=fake_sdk(tmp_path,fail_after)
     config=DirectKakaoConfig(enabled=True,node_path=shutil.which("node"),sdk_root=sdk,request_timeout=3.0)

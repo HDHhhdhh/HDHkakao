@@ -145,6 +145,24 @@ def isolated_gui_fixture(*, visible=False, geometry=(1024, 720), scaling=4 / 3, 
                 pass  # A visible preview may already have been closed by its reviewer.
 
 
+def test_validated_selection_launches_one_worker_without_confirmation_or_countdown():
+    with isolated_gui_fixture() as fixture:
+        app = fixture.app
+        due = (datetime.now() + timedelta(days=1)).replace(minute=15, second=0, microsecond=0)
+        app.rows = [MessageRow(2, "fixture", "synthetic message", scheduled_at=due)]
+        selected = list(enumerate(app.rows))
+        with patch("kakao_sender_gui.messagebox.askyesno") as confirm, patch("threading.Thread") as worker:
+            app.start_sending_after_preflight(selected)
+            app.start_sending_after_preflight(selected)
+        confirm.assert_not_called()
+        worker.assert_called_once()
+        worker.return_value.start.assert_called_once_with()
+        request, supervisor = worker.call_args.kwargs["args"]
+        assert request.selected == tuple(selected)
+        assert request.countdown == 0
+        assert app.active_run is supervisor
+
+
 class GuiLayoutTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

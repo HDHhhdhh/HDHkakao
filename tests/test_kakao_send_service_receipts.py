@@ -181,30 +181,30 @@ def test_bridge_initialization_failures_remain_pre_dispatch_errors():
     run.bridge.send_message.assert_not_called()
 
 
-def test_85_valid_receipts_keep_every_row_and_pause_only_between_30_row_batches():
+def test_85_valid_receipts_process_every_row_without_batch_waits_by_default():
     run = run_fake(make_request(85))
     assert run.completed.failure is None
     assert len(run.records) == len(run.attempts) == len(run.starts) == 85
     assert all(record["status"] == "direct_sent" for record in run.records)
-    assert run.starts == [0.0] * 30 + [2.0] * 30 + [4.0] * 25
-    assert run.clock.waits == [2.0, 2.0]
+    assert run.starts == [0.0] * 85
+    assert run.clock.waits == []
     assert len({record["chat_id"] for record in run.records}) == 85
     assert len({record["log_id"] for record in run.records}) == 85
 
 
-@pytest.mark.parametrize("configured", [0, -1, 0.5, None, False, "bad", float("nan"), float("inf")])
+@pytest.mark.parametrize("configured", [-1, 0.5, None, False, "bad", float("nan"), float("inf")])
 def test_invalid_or_short_pause_never_bypasses_minimum(configured):
     assert direct_send_batch_policy({"direct_send_batch_pause_seconds": configured}) == (30, 2.0)
 
 
 @pytest.mark.parametrize("configured", [0, -1, 31, 1000000, 1.5, None, False, True, "3", float("nan"), float("inf")])
 def test_invalid_or_oversized_batch_uses_default(configured):
-    assert direct_send_batch_policy({"direct_send_batch_size": configured}) == (30, 2.0)
+    assert direct_send_batch_policy({"direct_send_batch_size": configured}) == (30, 0.0)
 
 
 @pytest.mark.parametrize("configured", [1, 5, 30])
 def test_valid_smaller_batch_sizes_are_honored(configured):
-    run = run_fake(make_request(config={"direct_send_batch_size": configured}))
+    run = run_fake(make_request(config={"direct_send_batch_size": configured, "direct_send_batch_pause_seconds": 2}))
     assert run.starts == [2.0 * (index // configured) for index in range(3)]
 
 
@@ -217,7 +217,7 @@ def test_configured_pause_is_added_after_final_call_in_batch():
 
 @pytest.mark.parametrize("count,waits", [(1, []), (30, []), (31, [2.0]), (60, [2.0])])
 def test_first_batch_has_no_forced_per_row_wait_or_final_trailing_pause(count, waits):
-    run = run_fake(make_request(count))
+    run = run_fake(make_request(count, config={"direct_send_batch_pause_seconds": 2}))
     assert run.clock.waits == waits
 
 
@@ -228,14 +228,14 @@ def test_old_per_message_interval_setting_no_longer_delays_rows():
 
 
 def test_pre_dispatch_mapping_error_is_not_counted_as_a_batch_call():
-    request = make_request(5, config={"direct_send_batch_size": 2})
+    request = make_request(5, config={"direct_send_batch_size": 2, "direct_send_batch_pause_seconds": 2})
     run = run_fake(replace(request, chat_mappings=request.chat_mappings[1:]))
     assert run.starts == [0.0, 0.0, 2.0, 2.0]
     assert [record["status"] for record in run.records] == ["error"] + ["direct_sent"] * 4
 
 
 def test_message_and_multiple_attachments_count_as_one_direct_row(tmp_path):
-    request = make_request(3, config={"direct_send_batch_size": 2})
+    request = make_request(3, config={"direct_send_batch_size": 2, "direct_send_batch_pause_seconds": 2})
     attachments = tuple(tmp_path / name for name in ("synthetic-a.pdf", "synthetic-b.pdf"))
     for attachment in attachments:
         attachment.write_bytes(b"%PDF- synthetic")
@@ -249,7 +249,7 @@ def test_message_and_multiple_attachments_count_as_one_direct_row(tmp_path):
 
 
 def test_cancel_during_pacing_never_marks_or_dispatches_next_attempt():
-    run = run_fake(make_request(85), cancel_on_wait=True)
+    run = run_fake(make_request(85, config={"direct_send_batch_pause_seconds": 2}), cancel_on_wait=True)
     assert run.completed.cancelled is True
     assert run.attempts == [(index, "direct") for index in range(30)]
     assert run.starts == [0.0] * 30

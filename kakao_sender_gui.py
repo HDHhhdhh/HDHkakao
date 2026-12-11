@@ -526,7 +526,6 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         self.previous_limit_before_test_one = 0
         self.start_at_var = tk.IntVar(value=1)
         self.limit_var = tk.IntVar(value=0)
-        self.countdown_var = tk.IntVar(value=5)
         self.delay_scale_var = tk.DoubleVar(value=1.0)
         self.progress_var = tk.DoubleVar(value=0)
         self.elapsed_var = tk.StringVar(value="00:00:00")
@@ -627,7 +626,7 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         frame = frames[-1] if frames else None
         stage = next((name for flag, name in (
             ("_document_loading", "document_load"), ("_auto_match_loading", "matching"),
-            ("_send_confirmation_active", "confirmation"), ("active_run", "sending"),
+            ("_send_preflight_active", "preflight"), ("active_run", "sending"),
             ("_diagnostic_busy", "diagnostics"),
         ) if self.__dict__.get(flag)), "idle")
         try:
@@ -656,7 +655,7 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
             return "종료 중"
         if state.get("active_run") is not None or (worker is not None and worker.is_alive()):
             return "실행 중"
-        if state.get("_auto_match_waiting_to_send") or state.get("_send_confirmation_active"):
+        if state.get("_auto_match_waiting_to_send") or state.get("_send_preflight_active"):
             return "발송 확인 중"
         if action == "open":
             return ""
@@ -3096,22 +3095,22 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
     def start_sending_after_preflight(self, selected, *, blocked_direct_names=(), send_mode="normal") -> None:
         if self.action_block("open"):
             return
-        self._send_confirmation_active = True
+        self._send_preflight_active = True
         KakaoSenderApp.refresh_primary_action_visual(self)
         try:
-            self._confirm_and_start_send(selected, blocked_direct_names=blocked_direct_names, send_mode=send_mode)
+            self._validate_and_start_send(selected, blocked_direct_names=blocked_direct_names, send_mode=send_mode)
         finally:
-            self._send_confirmation_active = False
+            self._send_preflight_active = False
             KakaoSenderApp.refresh_primary_action_visual(self)
 
-    def _confirm_and_start_send(
+    def _validate_and_start_send(
         self,
         selected: list[tuple[int, MessageRow]],
         *,
         blocked_direct_names: Iterable[Any] = (),
         send_mode: str = "normal",
     ) -> None:
-        """Run the existing validation/confirmation/worker launch path."""
+        """Launch one worker after the selected rows pass validation."""
 
         if self.active_run is not None:
             messagebox.showinfo("실행 중", "이미 발송 작업이 실행 중입니다.")
@@ -3130,26 +3129,7 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
             self.run_row_indexes = None
             return
         fallback_schedule = None if send_mode == "macro_retry" else self.common_schedule_datetime()
-        direct_count, direct_targets = direct_send_target_preview(
-            selected,
-            fallback_schedule,
-            direct_enabled,
-            self.direct_mappings,
-            self.direct_mapping_labels,
-            excluded_names=blocked_direct_names,
-        )
-        routes = delivery_routes((row for _, row in selected), fallback_schedule,
-                                 direct_enabled, self.direct_mappings, blocked_direct_names)
-        target_preview = "\n".join(direct_targets[:12])
-        if len(direct_targets) > 12:
-            target_preview += f"\n- 그 외 {len(direct_targets) - 12}곳"
-        route_text = route_summary(routes)
-        screen_note = "\n화면·예약 등록은 마우스와 키보드를 사용합니다. Shift+Esc로 중단할 수 있습니다." if any(r in {"화면", "예약 등록"} for r in routes) else "\n이 작업은 PC 화면을 사용하지 않습니다."
-        accepted = messagebox.askyesno(
-            "직접 전송 대상 확인" if direct_count else "발송 내용 확인",
-            f"{route_text}{screen_note}\n\n{target_preview}\n\n미리보기의 수신자·본문·첨부를 확인했습니다. 계속할까요?",
-        )
-        if not accepted or self.__dict__.get("_close_requested"):
+        if self.__dict__.get("_close_requested"):
             self.status_var.set("발송 취소")
             self.run_row_indexes = None
             return
@@ -3395,7 +3375,7 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         return SendRunRequest(
             selected=tuple(selected),
             config=config,
-            countdown=int(self.countdown_var.get() or 0),
+            countdown=0,
             delay_scale=float(self.delay_scale_var.get() or 1.0),
             common_schedule=common_schedule,
             continue_on_error=self.continue_error_var.get(),

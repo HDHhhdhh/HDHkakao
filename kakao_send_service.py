@@ -35,13 +35,15 @@ def direct_send_batch_policy(config: dict[str, Any]) -> tuple[int, float]:
     batch_size = config.get("direct_send_batch_size", DEFAULT_DIRECT_SEND_BATCH_SIZE)
     if type(batch_size) is not int or not 1 <= batch_size <= DEFAULT_DIRECT_SEND_BATCH_SIZE:
         batch_size = DEFAULT_DIRECT_SEND_BATCH_SIZE
-    value = config.get("direct_send_batch_pause_seconds", MIN_DIRECT_SEND_BATCH_PAUSE_SECONDS)
+    value = config.get("direct_send_batch_pause_seconds", 0.0)
     if isinstance(value, bool):
         return batch_size, MIN_DIRECT_SEND_BATCH_PAUSE_SECONDS
     try:
         pause = float(value)
     except (TypeError, ValueError, OverflowError):
         return batch_size, MIN_DIRECT_SEND_BATCH_PAUSE_SECONDS
+    if pause == 0:
+        return batch_size, 0.0
     return batch_size, max(MIN_DIRECT_SEND_BATCH_PAUSE_SECONDS, pause) if math.isfinite(pause) else MIN_DIRECT_SEND_BATCH_PAUSE_SECONDS
 
 
@@ -342,7 +344,7 @@ class SendService:
             raise AssertionError("unreachable direct recovery state")
 
         def wait_for_direct_slot() -> None:
-            if not direct_dispatch_count or direct_dispatch_count % direct_batch_size:
+            if not direct_batch_pause or not direct_dispatch_count or direct_dispatch_count % direct_batch_size:
                 context.raise_if_cancelled()
                 return
             # Pause only before the next batch: never delay the first call or

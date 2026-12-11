@@ -42,7 +42,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "send_enter_presses": 2,
     "send_enter_interval": 0.2,
     "direct_send_batch_size": 30,
-    "direct_send_batch_pause_seconds": 2.0,
+    "direct_send_batch_pause_seconds": 0.0,
     "delays": {
         "after_focus": 0.5,
         "after_click_search": 0.2,

@@ -70,7 +70,7 @@ class HubLoadingMixin:
             or (worker is not None and worker.is_alive())
             or state.get("_auto_match_waiting_to_send")
             or state.get("_active_send_preparation_token") is not None
-            or state.get("_send_confirmation_active")
+            or state.get("_send_preflight_active")
         )
 
     def _set_document_read_state(self, loading: bool) -> None:
