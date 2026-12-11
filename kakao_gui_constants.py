@@ -25,6 +25,7 @@ SCHEDULE_PICKER_MINUTES: Final[tuple[int, ...]] = tuple(range(0, 60, 5))
 KOREAN_WEEKDAYS: Final[str] = "월화수목금토일"
 
 SUCCESS_RESULT_STATUSES: Final[frozenset[str]] = frozenset({"sent", "pasted", "scheduled", "schedule_acknowledged", "direct_sent"})
+CLEARABLE_RESULT_STATUSES: Final[frozenset[str]] = SUCCESS_RESULT_STATUSES - {"pasted"}
 
 CLOSE_WAIT_TIMEOUT_SECONDS: Final[float] = 5.0
 

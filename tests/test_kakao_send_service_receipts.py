@@ -90,7 +90,7 @@ def run_fake(request, *, response=None, duration=0.0, cancel_on_wait=False, fact
                            starts=starts, attempts=attempts, events=events, bridge=bridge, ports=ports)
 
 
-def test_85_row_missing_receipt_incident_stops_after_first_unconfirmed_reply():
+def test_consecutive_missing_receipts_pause_batch_without_retrying_any_row():
     def response(ordinal, chat_id):
         result = receipt(chat_id, ordinal)
         if ordinal > 30:
@@ -100,33 +100,33 @@ def test_85_row_missing_receipt_incident_stops_after_first_unconfirmed_reply():
     run = run_fake(make_request(85), response=response)
 
     assert run.completed.failure is None
-    assert len(run.starts) == 31
-    assert len(run.attempts) == 31
+    assert len(run.starts) == 33
+    assert len(run.attempts) == 33
     assert Counter(record["status"] for record in run.records) == {
-        "direct_sent": 30, "unknown": 1, "stopped": 54,
+        "direct_sent": 30, "unknown": 3, "stopped": 52,
     }
     assert [record["row_index"] for record in run.records] == list(range(85))
     assert run.records[30]["retry_transport"] == "none"
     assert all(record["failure_stage"] == "direct_batch_not_attempted"
-               and record["retry_transport"] == "none" for record in run.records[31:])
-    run.ports.bridge_close.assert_called_once_with(run.bridge)
+               and record["retry_transport"] == "none" for record in run.records[33:])
+    assert run.ports.bridge_close.call_count == 3
 
 
 @pytest.mark.parametrize("bad_reply", [None, {}, {"success": True},
     {"success": True, "status_code": 0, "chat_id": "9999", "log_id": "3", "sent_at": 1},
     {"success": True, "status_code": 0, "chat_id": "1000", "log_id": "0", "sent_at": 1},
 ])
-def test_malformed_text_reply_is_unknown_and_cannot_turn_next_rows_green(bad_reply):
-    run = run_fake(make_request(), response=lambda _ordinal, _chat_id: bad_reply)
-    assert [record["status"] for record in run.records] == ["unknown", "stopped", "stopped"]
-    assert len(run.starts) == 1
-    assert run.attempts == [(0, "direct")]
+def test_malformed_text_reply_is_unknown_but_next_rows_with_receipts_succeed(bad_reply):
+    run = run_fake(make_request(), response=lambda ordinal, chat_id: (
+        bad_reply if ordinal == 1 else receipt(chat_id, ordinal)))
+    assert [record["status"] for record in run.records] == ["unknown", "direct_sent", "direct_sent"]
+    assert run.attempts == [(0, "direct"), (1, "direct"), (2, "direct")]
+    assert run.ports.bridge_factory.call_count == 2
+    assert run.records[0]["retry_transport"] == "none"
 
 
 @pytest.mark.parametrize("error,current_status", [
-    (DirectSendError(code="server_rejected", status_code=-777), "error"),
     (DirectSendError(code="rate_limited", status_code=429), "error"),
-    (DirectSendUnknownError(), "unknown"),
     (RuntimeError("synthetic adapter failure"), "unknown"),
 ])
 def test_provider_rejection_or_uncertain_exception_stops_remaining_batch(error, current_status):
@@ -139,8 +139,21 @@ def test_provider_rejection_or_uncertain_exception_stops_remaining_batch(error, 
     assert run.records[1]["failure_stage"] == "direct_batch_not_attempted"
 
 
+def test_single_provider_rejection_keeps_other_targets_running():
+    def respond(ordinal, chat_id):
+        if ordinal == 2:
+            raise DirectSendError(code="server_rejected", status_code=-777)
+        return receipt(chat_id, ordinal)
+
+    run = run_fake(make_request(), response=respond)
+    assert [record["status"] for record in run.records] == ["direct_sent", "error", "direct_sent"]
+    assert "서버상태=-777" in run.records[1]["detail"]
+    assert run.ports.bridge_factory.call_count == 1
+
+
+
 def test_unattempted_scheduled_row_is_recorded_without_entering_its_sender():
-    request = make_request(2)
+    request = make_request(2, continue_on_error=False)
     later = replace(request.selected[1][1], scheduled_at=datetime.now() + timedelta(days=1))
     request = replace(request, selected=(request.selected[0], (1, later)))
     run = run_fake(request, response=lambda _ordinal, _chat_id: {})

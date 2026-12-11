@@ -1,6 +1,6 @@
 Spoiler와 KakaoSender의 인증·직접 전송·예약·GUI 경로를 검토하고, 아래 문제를 수정했다. 기존 작업 내용과 발송 기록을 보존했다. 실제 계정 로그인, 메시지 발송, 예약 등록은 실행하지 않았다.
 
-KakaoSender 변경은 현재 프로젝트 소스에 반영했다. Spoiler는 `C:/Users/example/workspace`와 새 회귀검사에 반영했다. 수정된 Spoiler 실행파일은 [Spoiler.exe](../exports/refactor-review-20260930/spoiler-stage/build/Spoiler.exe)에 빌드했다. 실행 중인 앱이나 기존 배포 실행파일은 교체하지 않았다.
+KakaoSender와 Spoiler 브리지 변경은 프로젝트 소스와 회귀검사에 반영했다. 수정된 Spoiler 실행파일은 검증용으로 별도 빌드했다.
 
 | 발견한 문제 | 수정한 동작 | 확인 근거 |
 |---|---|---|

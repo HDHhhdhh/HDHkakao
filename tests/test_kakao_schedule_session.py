@@ -9,7 +9,7 @@ import pytest
 from kakao_schedule_session import NativeScheduleSession
 from kakao_schedule_journal import ScheduleJournal
 from kakao_schedule_capacity import CapacityError
-from kakao_sender import MessageRow, ScheduleNotSubmittedError, MacroSendUnknownError, MacroSendCancelled
+from kakao_sender import MessageRow, ScheduleDraftConflictError, ScheduleNotSubmittedError, MacroSendUnknownError, MacroSendCancelled
 
 
 def row(i=1):
@@ -76,6 +76,61 @@ def test_chat_close_failure_preserves_success_and_blocks_next_native_input(tmp_p
     assert session.register(first).acknowledged
 
 
+def test_mapped_reservation_passes_the_saved_chat_id_to_the_driver(tmp_path):
+    session, _, driver = setup(tmp_path, count=0)
+    item = row()
+    session.chat_mappings = {item.chat_name: "12345", "another room": "67890"}
+    factory = Mock(return_value=driver)
+    session.driver_factory = factory
+    session.prepare_batch([item])
+    assert session.register(item).acknowledged
+    factory.assert_called_once_with(session.output, cancel_event=session.cancel_event,
+                                    known_chat_ids=("12345", "67890"))
+    driver.prepare.assert_called_once_with(item, expected_chat_id="12345")
+
+
+def test_draft_conflict_preserves_receipt_and_only_resubmits_unattempted_row(tmp_path):
+    session, journal, driver = setup(tmp_path, count=0)
+    first, second = row(1), row(2)
+    session.prepare_batch([first, second])
+    assert session.register(first).acknowledged
+    driver.prepare.side_effect = ScheduleDraftConflictError('기존 초안 확인 필요')
+    with pytest.raises(ScheduleNotSubmittedError, match='native_draft_conflict'):
+        session.register(second)
+    assert journal.get(second).state == 'rejected_before_submit'
+    driver.discard_owned_draft.assert_not_called()
+    assert driver.submit.call_count == 1
+
+    driver.check_no_open_draft.side_effect = ScheduleDraftConflictError('기존 초안 확인 필요')
+    with pytest.raises(ScheduleDraftConflictError):
+        session.prepare_batch([first, second])
+    assert driver.submit.call_count == 1
+    driver.check_no_open_draft.side_effect = None
+    driver.prepare.side_effect = None
+    assert session.prepare_batch([first, second]) == [second]
+    assert session.register(first).acknowledged
+    assert session.register(second).acknowledged
+    assert [entry.args[0] for entry in driver.submit.call_args_list] == [first, second]
+
+
+def test_error_after_durable_receipt_does_not_relabel_it_unknown(tmp_path):
+    session, journal, driver = setup(tmp_path, count=0)
+    item = row()
+    session.prepare_batch([item])
+    submit = driver.submit.side_effect
+
+    def fail_after_receipt(*args):
+        submit(*args)
+        raise OSError("diagnostic logging failed")
+
+    driver.submit.side_effect = fail_after_receipt
+    result = session.register(item)
+    assert result.acknowledged
+    assert result.cleanup_error == "diagnostic logging failed"
+    assert session.register(item).acknowledged
+    assert driver.submit.call_count == 1
+
+
 def test_previously_verified_row_never_reenters_native_input(tmp_path):
     session,journal,driver=setup(tmp_path)
     item=row();journal.prepare([item]);journal.mark_submitting(item);journal.mark_verified(item)
@@ -139,13 +194,15 @@ def test_physical_escape_skips_cleanup_input_and_retains_retryable_evidence(tmp_
     driver.discard_owned_draft.assert_not_called();driver.submit.assert_not_called()
 
 
-def test_cleanup_error_cannot_erase_pre_submit_evidence(tmp_path):
+def test_pre_submit_readback_failure_preserves_form_and_receipt(tmp_path):
     session,journal,driver=setup(tmp_path)
     item=row();session.prepare_batch([item])
     driver.prepare.side_effect=ValueError('original readback')
-    driver.discard_owned_draft.side_effect=RuntimeError('cleanup failed')
     with pytest.raises(ScheduleNotSubmittedError,match='original readback'):session.register(item)
     assert journal.get(item).safe_to_submit
+    driver.discard_owned_draft.assert_not_called()
+    driver.close_registered_chat.assert_not_called()
+    driver.submit.assert_not_called()
 
 
 def test_failed_repreparation_does_not_reuse_previous_batch_admission(tmp_path):
@@ -204,7 +261,7 @@ def test_unknown_previous_attempt_is_held_while_unrelated_pending_rows_proceed(t
     with pytest.raises(MacroSendUnknownError):session.register(item)
     assert journal.get(item).state=='unknown'
     assert driver.submit.call_count==1
-    driver.dismiss_matching_draft.assert_called_once_with([item,pending])
+    driver.check_no_open_draft.assert_called_once_with()
     driver.read_pending_count.assert_not_called()
     driver.verify_list.assert_not_called()
     driver.prepare.assert_called_once_with(pending)
@@ -215,7 +272,7 @@ def test_batch_containing_only_prior_unknown_never_opens_a_window(tmp_path):
     item=row();journal.prepare([item]);journal.mark_submitting(item);journal.mark_unknown(item)
     assert session.prepare_batch([item]) == []
     assert journal.get(item).key in session.unresolved_keys
-    driver.dismiss_matching_draft.assert_not_called()
+    driver.check_no_open_draft.assert_not_called()
     driver.prepare.assert_not_called()
 
 

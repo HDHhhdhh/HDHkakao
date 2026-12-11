@@ -679,6 +679,10 @@ def redact_error(error: BaseException | Any, fallback: str = "operation failed")
             if error.cause_status_code is not None:
                 detail += f" · 서버상태={error.cause_status_code}"
             return detail
+        if isinstance(error, DirectSendUnknownError) and error.cause_code:
+            return f"{_safe_code(code)} · 원인={error.cause_code}"
+        if isinstance(error, DirectSendError) and type(error.status_code) is int:
+            return f"{_safe_code(code)} · 서버상태={error.status_code}"
         return _safe_code(code)
     return fallback
 
@@ -967,8 +971,10 @@ class DirectSendUnknownError(DirectSendError):
         *,
         code: str = "send_outcome_unknown",
         status_code: int | None = None,
+        cause_code: str | None = None,
     ) -> None:
         self.ambiguous = True
+        self.cause_code = _safe_code(cause_code) if cause_code else None
         super().__init__(message, code=code, status_code=status_code)
 
 
@@ -1525,7 +1531,10 @@ class KakaoDirectBridge:
             code, status_code, ambiguous = _redact_protocol_error(error if isinstance(error, Mapping) else None)
             if command in _MUTATION_COMMANDS:
                 if ambiguous:
-                    raise DirectSendUnknownError(code=code, status_code=status_code) from None
+                    raise DirectSendUnknownError(
+                        code=code, status_code=status_code,
+                        cause_code=error.get("cause_code") if isinstance(error, Mapping) else None,
+                    ) from None
                 if (isinstance(error, Mapping) and code == "session_acquire_failed"
                         and error.get("send_phase") == "prewrite" and error.get("kind") == "explicit"):
                     raise DirectSendNotStartedError(

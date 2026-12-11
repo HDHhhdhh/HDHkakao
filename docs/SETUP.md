@@ -17,7 +17,9 @@ npm --prefix .\bridge ci --ignore-scripts --no-audit --no-fund
 
 `requirements.txt`는 고정된 실행 의존성 목록을 읽습니다. `npm ci`는 저장된 잠금 파일의 정확한 버전을 설치합니다. `--ignore-scripts`는 SDK에 함께 포함된 다른 메신저용 설치 스크립트를 실행하지 않습니다. 카카오 브리지 검증에는 SDK 모듈과 필요한 인터페이스를 불러오는 검사도 포함합니다.
 
-Node SDK의 탐색 순서는 명시적 설정의 `sdk_root`, `KAKAO_AGENT_MESSENGER_ROOT`, 프로젝트의 `bridge/node_modules/agent-messenger`, 프로젝트의 `agent-messenger`, 기존 Spoiler 설치 경로입니다. 기존 설정에 외부 `sdk_root`가 저장되어 있으면 해당 경로를 계속 사용합니다. `연결 준비 점검`에서 실제 선택된 SDK와 버전을 확인하세요.
+Node SDK의 탐색 순서는 명시적 설정의 `sdk_root`, `KAKAO_AGENT_MESSENGER_ROOT`, 프로젝트의 `bridge/node_modules/agent-messenger`입니다. 기존 설정에 외부 `sdk_root`가 저장되어 있으면 해당 경로를 계속 사용합니다. `연결 준비 점검`에서 실제 선택된 SDK와 버전을 확인하세요.
+
+Codex가 설치를 맡는 경우 [one-shot 지시문](CODEX_ONE_SHOT.md)을 사용하세요. Spoiler의 빌드에는 [고정한 Windows x64 Node 실행 파일](../spoiler/tools/runtime-lock.json)과 같은 설치에 포함된 npm이 필요합니다.
 
 Python 설치에는 Tkinter가 포함되어 있어야 합니다. Windows의 Python 정식 설치 프로그램에서 Tcl/Tk 옵션을 포함하면 됩니다. 파일 드래그앤드롭에는 잠금 파일에 포함된 `tkinterdnd2`가 필요하며, 로딩하지 못한 환경에서도 파일 선택과 경로 입력은 사용할 수 있습니다. 직접 전송을 켠 즉시 텍스트·첨부 행에는 화면 좌표가 필요하지 않습니다. 즉시 화면 전송에는 PC 카카오톡과 화면 좌표 설정이 필요합니다. 자동 예약은 PC 카카오톡의 실제 창을 찾아 제어하며 Windows OCR의 한국어 인식 기능을 사용합니다. Codex·LLM API는 사용하지 않습니다.
 

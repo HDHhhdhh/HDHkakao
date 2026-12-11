@@ -67,6 +67,7 @@ test("a failed WRITE is attempted once and becomes unknown", async () => {
     sendWriteOnce(session, FakeLong, "777", "hello"),
     (error) =>
       error?.code === "send_outcome_unknown" &&
+      error?.receiptReason === "write_request_error" &&
       error?.responseFailureKind === "transient_or_unknown",
   );
   assert.equal(calls, 1);

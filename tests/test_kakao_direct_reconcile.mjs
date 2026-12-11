@@ -3,6 +3,7 @@ import test from "node:test";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { historyWatermark } from "../bridge/kakao_direct_bridge.mjs";
 import { reconcileDirectTextHistory, reconcileLatestHistorySnapshot } from "../bridge/kakao_direct_reconcile.mjs";
 
@@ -247,7 +248,7 @@ test("watermark IDs are lossless signed 64-bit values including a real zero", ()
 
 test("watermark accepts installed SDK BSON number and Long decoding without a session", (t) => {
   const sdkRoot = process.env.KAKAO_AGENT_MESSENGER_ROOT ||
-    "C:/Users/example/workspace";
+    fileURLToPath(new URL("../bridge/node_modules/agent-messenger/", import.meta.url));
   const manifest = join(sdkRoot, "package.json");
   if (!existsSync(manifest)) { t.skip("installed SDK is unavailable"); return; }
   const { BSON, Long } = createRequire(manifest)("bson");

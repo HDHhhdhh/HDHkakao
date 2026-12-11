@@ -106,6 +106,7 @@ class HubRunPanelsMixin:
         self._file_match_failed = False
         self.cancel_cell_edit()
         self.rows = [row for _, row in selected]
+        self._preview_results_by_row = {}
         self.file_path = Path(recovery.source_path) if recovery.source_path else None
         self.results = [dict(r, row_index=index_map[r["row_index"]]) for r in recovery.results
                         if retry_only and r["row_index"] in index_map]
@@ -115,7 +116,6 @@ class HubRunPanelsMixin:
         self.run_row_indexes = None
         self.undo_stack = []
         self._recovery_of = recovery.run_id
-        self._recovery_source_indexes = {new: old for old, new in index_map.items()}
         self._recovery_sources_by_number = {row.row_number: (recovery.run_id, old) for old, row in selected}
         self._recovery_retry_records_by_number = {self.rows[r["row_index"]].row_number: dict(r) for r in self.results}
         self._last_run_sources_by_number = {}

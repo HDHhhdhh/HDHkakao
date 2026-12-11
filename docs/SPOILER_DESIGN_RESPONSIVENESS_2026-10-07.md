@@ -4,7 +4,7 @@
 
 기존 C# WPF 앱을 유지했다. 추가 UI 라이브러리는 없다. 실제 메시지 수신·직접 답장 API와 저장 형식은 유지했다. 이번 검사는 가상 계정과 가상 대화만 사용했다. 사용자의 실제 메시지는 읽거나 보내지 않았다.
 
-원본 프로젝트: `C:/Users/example/workspace`.
+현재 Spoiler 소스는 저장소의 `spoiler/`에 있다.
 
 검사 자료: `exports/spoiler-design-response-20261007`.
 

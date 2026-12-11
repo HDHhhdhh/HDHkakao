@@ -599,6 +599,9 @@ function responseError(error, fallbackCode = "operation_failed") {
     ambiguous,
   };
   if (status !== undefined) body.status_code = status;
+  if (ambiguous && typeof error?.receiptReason === "string") {
+    body.cause_code = safeCode(error.receiptReason, "write_receipt_unknown");
+  }
   if (beforeWrite && code === "session_acquire_failed") {
     body.send_phase = "prewrite";
     body.retryable_prewrite = error.retryablePrewrite === true;

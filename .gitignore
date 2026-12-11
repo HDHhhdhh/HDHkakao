@@ -3,7 +3,11 @@ __pycache__/
 .pytest_cache/
 .venv/
 node_modules/
-config/*.local.json
+*.local.json
+/kakao_direct.json
+/kakao_direct.json.*
+/run-journal.sqlite3*
+/.envrc
 logs/
 *.log
 *.etl
@@ -28,6 +32,7 @@ obj/
 /native_schedule_recipient_samples.json
 /assets/native_schedule_recipients/
 /docs/RESERVATION_OCR_FIX_2026-10-10.md
+/docs/RESERVATION_FAILURE_AND_CLEAR_SUCCESS_2026-11-22.md
 *.exe
 *.dll
 *.pdb

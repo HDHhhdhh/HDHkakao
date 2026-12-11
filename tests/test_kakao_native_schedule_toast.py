@@ -63,7 +63,10 @@ def scenario(tmp_path, monkeypatch):
         paths[label] = tmp_path / (label+'.png')
         image.save(paths[label])
     paths['form'] = tmp_path/'form.png'
-    Image.new('RGB', (740, 1200), 'white').save(paths['form'])
+    image = Image.new('RGB', (740, 1200), 'white')
+    button_box = (304, 1084, 476, 1160)
+    image.paste('#fee500', button_box)
+    image.save(paths['form'])
     row = MessageRow(1, 'fixture room', 'fixture body', scheduled_at=datetime(2099, 1, 1, 10))
     chat = NativeWindow(2, row.chat_name, 'EVA', 9, (0, 0, 320, 600))
     form = NativeWindow(1, '예약 메시지', 'EVA', 9, (320, 0, 1060, 1200))
@@ -73,13 +76,13 @@ def scenario(tmp_path, monkeypatch):
     driver.gui.GetAncestor.return_value = form.handle
     driver.gui.IsWindow.return_value = False
     driver.body = Mock(return_value=row.text)
-    driver.last_verification = {'form_screenshot': str(paths['form'])}
+    driver.last_verification = {'form_screenshot': str(paths['form']), 'submit_button_box': button_box}
     journal = ScheduleJournal(tmp_path/'journal.sqlite3')
     journal.prepare([row])
 
     def frames(sequence, before='empty'):
         index = 0
-        def capture(window, label):
+        def capture(window, label, **kwargs):
             nonlocal index
             if label == 'before-submit-chat':
                 return paths[before]
@@ -222,10 +225,10 @@ def test_window_change_during_wait_does_not_acknowledge_or_reclick(scenario, mon
     driver, journal, row, _, _, _, frames, submit = scenario
     frames(['empty'])
     original = driver.capture.side_effect
-    def capture(window, label):
+    def capture(window, label, **kwargs):
         if label == 'submitted-chat':
             raise FocusSafetyError('window moved')
-        return original(window, label)
+        return original(window, label, **kwargs)
     driver.capture.side_effect = capture
     monkeypatch.setattr(native, 'recognize_image', Mock())
     with pytest.raises(FocusSafetyError, match='window moved'):

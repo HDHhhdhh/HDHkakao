@@ -22,6 +22,12 @@ DEFAULT_DIRECT_SEND_BATCH_SIZE = 30
 MIN_DIRECT_SEND_BATCH_PAUSE_SECONDS = 2.0
 MAX_DIRECT_PREWRITE_RECOVERIES = 2
 DIRECT_PREWRITE_RECOVERY_PAUSE_SECONDS = 2.0
+MAX_CONSECUTIVE_DIRECT_FAILURES = 3
+DIRECT_BATCH_BLOCKING_CODES = frozenset({
+    "rate_limited", "direct_disabled", "session_acquire_failed",
+    "auth_failed", "authentication_failed", "login_failed",
+    "credentials_invalid", "credentials_missing", "refresh_rejected",
+})
 
 
 def direct_send_batch_policy(config: dict[str, Any]) -> tuple[int, float]:
@@ -251,6 +257,8 @@ class SendService:
         direct_bridge_error: str | None = None
         macro_setup_error: str | None = None
         direct_dispatch_count = 0
+        consecutive_direct_failures = 0
+        reconnect_before_next_direct = False
         direct_batch_size, direct_batch_pause = direct_send_batch_policy(request.config)
         attachment_snapshot = None
         attachment_run_id = uuid.uuid4().hex
@@ -266,7 +274,20 @@ class SendService:
                 self.ports.bridge_close(closing_bridge)
 
         def send_direct_with_recovery(row: MessageRow, chat_id: str) -> Any:
-            nonlocal direct_bridge
+            nonlocal direct_bridge, reconnect_before_next_direct
+            if reconnect_before_next_direct:
+                # Recover the connection for the next row only. The row with
+                # an unknown outcome has already been written to the journal.
+                context.raise_if_cancelled()
+                try:
+                    close_active_direct_bridge()
+                except Exception:
+                    raise DirectSendNotStartedError(cause_code="bridge_close_failed") from None
+                try:
+                    direct_bridge = self.ports.bridge_factory(request.direct_config)
+                except Exception:
+                    raise DirectSendNotStartedError(cause_code="bridge_start_failed") from None
+                reconnect_before_next_direct = False
             for recovery in range(MAX_DIRECT_PREWRITE_RECOVERIES + 1):
                 context.raise_if_cancelled()
                 try:
@@ -410,7 +431,11 @@ class SendService:
                     )
                     raise
 
-        for remaining in range(request.countdown, 0, -1):
+        countdown = request.countdown
+        if selected and all(scheduled_for(row) is not None for _, row in selected):
+            context.raise_if_cancelled()
+            countdown = 0
+        for remaining in range(countdown, 0, -1):
             if context.cancel_requested:
                 context.emit("log", ("중지", "카운트다운 중 작업이 취소되었습니다."))
                 if request.send_mode == "macro_retry":
@@ -647,6 +672,7 @@ class SendService:
                         attachment_summary = direct_attachment_result_summary(result, row, chat_id)
                     else:
                         result = validate_direct_send_receipt(result, chat_id)
+                    consecutive_direct_failures = 0
                     status = "direct_sent"
                     display_status = "직접 전송"
                     log_id = (
@@ -703,8 +729,8 @@ class SendService:
                 if (scheduled_at is not None and type(registration) is ScheduleRegistrationResult
                         and registration.cleanup_error):
                     fatal_error = True
-                    context.emit("log", ("예약 후 창 정리 중단", registration.cleanup_error))
-                    context.emit("error", "예약 접수는 완료했지만 대화창 정리에서 중단했습니다.\n\n"
+                    context.emit("log", ("예약 접수 후 정리 중단", registration.cleanup_error))
+                    context.emit("error", "예약 접수는 완료했지만 이후 정리에서 중단했습니다.\n\n"
                                  +registration.cleanup_error+"\n\n이미 접수된 이 행은 다시 등록하지 않습니다. "
                                  "대상 대화창을 닫은 뒤 나머지 미시도 행을 이어서 진행하세요.")
                     break
@@ -757,6 +783,7 @@ class SendService:
                         "attachments": row.attachment_count,
                         "scheduled_at": scheduled_at_text,
                         "transport": "scheduled" if scheduled_at is not None else ("direct" if use_direct else ("macro_retry" if request.send_mode == "macro_retry" else "macro")),
+                        "chat_id": chat_id if direct_dispatch_started else "",
                         "failure_stage": "direct_prewrite" if direct_not_started else ("direct" if use_direct else getattr(exc, "stage", "schedule_prepare" if schedule_not_submitted else ("macro_retry" if request.send_mode == "macro_retry" else "macro"))),
                         "retry_transport": "direct" if direct_not_started else ("macro" if retryable else "none"),
                     }
@@ -766,11 +793,25 @@ class SendService:
                 category = "확인 필요" if unknown_outcome else "오류"
                 context.emit("log", (category, f"행 {row.row_number} | {row.chat_name} | {detail}"))
                 if direct_dispatch_started:
+                    consecutive_direct_failures += 1
+                    can_continue = (
+                        request.continue_on_error
+                        and isinstance(exc, DirectSendError)
+                        and not direct_not_started
+                        and exc.code not in DIRECT_BATCH_BLOCKING_CODES
+                        and exc.status_code not in (401, 403, 429)
+                        and consecutive_direct_failures < MAX_CONSECUTIVE_DIRECT_FAILURES
+                    )
+                    if can_continue:
+                        reconnect_before_next_direct = unknown_outcome
+                        context.emit("log", ("직접 전송", "현재 행을 남겨 두고 다음 대상부터 계속합니다."))
+                        context.emit("progress", int(done_count / total * 100))
+                        continue
                     fatal_error = True
                     record_unattempted_after_direct_stop(selected[done_count:])
                     stop_detail = ("연결을 복구하지 못해 현재 행과 후속 행은 발송하지 않았습니다. [실행 기록]에서 미시도 행을 이어서 진행할 수 있습니다."
                                    if direct_not_started else
-                                   "후속 행은 발송하지 않았습니다. 현재 행의 결과를 확인한 뒤 [실행 기록]에서 미시도 행을 확인하세요.")
+                                   "후속 행은 미시도 상태로 남겼습니다. 결과가 불명확한 행은 카카오톡에서 먼저 확인하세요.")
                     context.emit("log", ("직접 전송 중단", stop_detail))
                     context.emit("status", "직접 전송 중단 · 후속 행 미시도")
                     break
@@ -789,6 +830,17 @@ class SendService:
                             if unknown_outcome else
                             "- 열린 카카오톡 예약창과 오류 내용을 확인하세요. 등록 시각은 현재보다 최소 5분 이후여야 합니다.\n"
                         ) + "- 나머지 미시도 행은 [실행 기록]에서 이어서 진행할 수 있습니다."
+                    if getattr(exc, "stage", None) == "native_draft_conflict":
+                        error_message = (
+                            f"CSV {row.row_number}행 · {row.chat_name} · {scheduled_at_text}\n\n"
+                            f"{detail}\n\n"
+                            "카카오톡에서 초안을 확인하고 예약창을 닫은 뒤 이 행부터 이어서 진행하세요."
+                        )
+                        context.emit("error", error_message)
+                        break
+                    if getattr(exc, "stage", None) == "native_prepare" and schedule_not_submitted:
+                        next_action = ("열려 있는 예약 작성창을 확인하세요. 직접 등록했다면 이 행을 제외하세요. "
+                                       "다시 시도하려면 초안을 닫고 이 행부터 이어서 진행하세요.")
                     error_message = (
                         "안전 중단\n\n"
                         f"{detail}\n\n"

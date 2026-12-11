@@ -340,6 +340,12 @@ class HubRunFeedbackMixin:
         if active_run is None or event.run_id != active_run.run_id:
             return False
         if isinstance(event, SendRunProgress):
+            if event.kind == "error" and self.__dict__.get("_active_preview_rows"):
+                # The worker still owns the preview. Offer cleanup only after
+                # its terminal snapshot has committed every confirmed result.
+                self._preview_run_error = str(event.payload)
+                self.log("오류", self._preview_run_error)
+                return True
             self.handle_ui_event(event.kind, event.payload)
             return True
         self._flush_feedback_updates()
@@ -358,30 +364,65 @@ class HubRunFeedbackMixin:
         # duplicate delivery can therefore never commit or publish twice.
         self.active_run = None
         self.worker = None
-        self.results = completed.legacy_results()
+        run_results = completed.legacy_results()
+        run_error = self.__dict__.pop("_preview_run_error", "")
+        preview_rows = self.__dict__.pop("_active_preview_rows", None)
+        schedule_indexes = self.__dict__.pop("_active_preview_schedule_indexes", set())
+        self.results = run_results
         self._progress_results = {}
         self._running_row_indexes = set()
-        self.advance_run_origins(str(completed.run_id), self.results)
+        run_id = str(completed.run_id)
+        self.advance_run_origins(run_id, run_results)
+        scheduled_results = {record.get("row_index"): record for record in run_results
+                             if record.get("row_index") in schedule_indexes}
+        if preview_rows is not None:
+            rows_by_index = dict(preview_rows)
+            records = self.__dict__.setdefault("_preview_results_by_row", {})
+            for record in run_results:
+                index = record.get("row_index")
+                row = rows_by_index.get(index)
+                if (row is not None and record.get("row") == row.row_number
+                        and index < len(self.rows) and self.rows[index] == row):
+                    records[row] = record
+            # Resume directly from this preview with the same durable claim
+            # that [실행 기록] would use. The journal rechecks eligibility.
+            if not self.__dict__.get("_journal_error"):
+                latest = self.__dict__.get("_last_run_sources_by_number", {})
+                sources = self.__dict__.setdefault("_recovery_sources_by_number", {})
+                results_by_index = {record["row_index"]: record for record in run_results}
+                for index, row in preview_rows:
+                    source = (run_id, index)
+                    result = results_by_index.get(index)
+                    resumable = result is not None and (
+                        result["status"] == "stopped"
+                        or (result.get("failure_stage") == "direct" and result["status"] == "error"
+                            and result.get("retry_transport") == "macro")
+                    )
+                    if latest.get(row.row_number) == source and (resumable or (index in schedule_indexes and result is None)):
+                        sources[row.row_number] = source
+            self.results = self.preview_result_records()
+            self.run_total = len(self.rows)
+            self.render_saved_row_statuses()
         self.restore_send_controls()
         self.update_summary()
-        if self.results:
+        if run_results:
             try:
-                log_path = write_log(LOG_DIR, self.results, run_id=str(completed.run_id))
+                log_path = write_log(LOG_DIR, run_results, run_id=str(completed.run_id))
                 self.log("로그", f"결과 로그 저장: {log_path}")
             except Exception as exc:
                 self.log("오류", f"결과 로그 저장 실패: {exc}")
 
-        failed_rows = [item for item in self.results if item["status"] == "error"]
-        unknown_rows = [item for item in self.results if item["status"] == "unknown"]
+        failed_rows = [item for item in run_results if item["status"] == "error"]
+        unknown_rows = [item for item in run_results if item["status"] == "unknown"]
         if failed_rows:
             self.log_failed_summary(failed_rows)
+        unknown_notice = ""
         if unknown_rows:
             self.log_uncertain_summary(unknown_rows)
-            messagebox.showwarning(
-                "전송 결과 확인 필요",
+            unknown_notice = (
                 f"{len(unknown_rows)}건의 처리 결과를 확정할 수 없습니다.\n\n"
                 "예약 건은 카카오톡 예약 목록의 대상·본문·일시를, 즉시 전송 건은 대화방의 수신 내용을 확인하세요.\n\n"
-                "중복 처리를 막기 위해 자동 재전송 대상에서는 제외했습니다. 미시도 행은 [실행 기록]에서 이어서 진행할 수 있습니다.",
+                "중복 처리를 막기 위해 결과 미확인 행은 자동 재전송에서 제외했습니다. 미시도 행은 현재 목록에서 이어서 진행할 수 있습니다."
             )
 
         if completed.failure is not None:
@@ -396,16 +437,16 @@ class HubRunFeedbackMixin:
             operation = failure.operation or "cleanup"
             self.log("정리", f"실행 정리 경고: {operation} ({failure.exception_type})")
 
-        success = sum(1 for item in self.results if item["status"] in SUCCESS_RESULT_STATUSES)
+        success = sum(1 for item in run_results if item["status"] in SUCCESS_RESULT_STATUSES)
         failed = len(failed_rows)
         unknown = len(unknown_rows)
         batch_unattempted = sum(
             item.get("status") == "stopped" and item.get("failure_stage") == "direct_batch_not_attempted"
-            for item in self.results
+            for item in run_results
         )
         prewrite_unattempted = sum(
             item.get("status") == "stopped" and item.get("failure_stage") == "direct_prewrite"
-            for item in self.results
+            for item in run_results
         )
         retryable = len(
             macro_retry_result_indexes(
@@ -419,9 +460,21 @@ class HubRunFeedbackMixin:
             self.status_var.set(f"연결 복구 중단 · 성공 {success}건 · 미시도 {prewrite_unattempted + batch_unattempted}건 · [실행 기록]에서 이어서 진행")
         elif batch_unattempted:
             self.status_var.set(f"직접 전송 중단 · 실패 {failed}건 · 확인 필요 {unknown}건 · 후속 {batch_unattempted}건 미시도")
+        elif schedule_indexes:
+            statuses = [item["status"] for item in scheduled_results.values()]
+            accepted = statuses.count("scheduled") + statuses.count("schedule_acknowledged")
+            stopped = statuses.count("stopped")
+            unattempted = len(schedule_indexes) - len(scheduled_results)
+            summary = f"예약 접수 {accepted}건 · 제출 전 중단 {stopped}건 · 미시도 {unattempted}건"
+            if statuses.count("unknown"):
+                summary += f" · 접수 확인 필요 {statuses.count('unknown')}건"
+            if statuses.count("error"):
+                summary += f" · 실패 {statuses.count('error')}건"
+            self.status_var.set(summary)
+            self.log("예약", summary)
         elif unknown:
             suffix = f" · 직접 실패 2차 전송 {retryable}건 대기" if retryable else ""
-            self.status_var.set(f"완료 · 확인 필요 {unknown}건 · 자동 재전송 제외{suffix}")
+            self.status_var.set(f"처리 완료 · 성공 {success}건 · 실패 {failed}건 · 확인 필요 {unknown}건{suffix}")
         elif retryable:
             self.status_var.set(f"완료 · 직접 실패 {retryable}건 · [직접 실패 2차 전송]을 누르세요")
         elif completed.failure is not None:
@@ -434,6 +487,29 @@ class HubRunFeedbackMixin:
         unattempted_note = f", 미시도 {unattempted_count}건" if unattempted_count else ""
         self.log("완료", f"작업 종료: 성공 {success}건, 실패 {failed}건, 확인 필요 {unknown}건{unattempted_note}")
         self.run_row_indexes = None
+
+        interrupted = (run_error or failed_rows or unknown_rows or completed.cancelled or completed.failure
+                       or any(record["status"] == "stopped" for record in run_results))
+        count = (len(self.clearable_row_indexes()) if preview_rows and interrupted
+                 and not self.__dict__.get("_close_requested") else 0)
+        notice = "\n\n".join(filter(None, (run_error, unknown_notice)))
+        direct_partial = any(record.get("transport") == "direct"
+                             and record.get("failure_stage") in {"direct", "direct_prewrite", "direct_batch_not_attempted"}
+                             and record["status"] in {"error", "unknown", "stopped"} for record in run_results)
+        if count and direct_partial and not self.__dict__.get("_journal_error"):
+            self.clear_successful_rows()
+            count = 0
+            if unknown_notice:
+                self.status_var.set(f"성공 {success}건 · 실패 {failed}건 · 확인 필요 {unknown}건 · 미시도 {unattempted_count}건")
+        if count:
+            prompt = f"성공한 {count}건을 미리보기에서 비울까요? 원본 파일은 유지됩니다."
+            if messagebox.askyesno("성공한 행 비우기", "\n\n".join(filter(None, (notice, prompt))),
+                                    default="no", parent=self):
+                self.clear_successful_rows()
+        elif run_error:
+            messagebox.showerror("실행 오류", notice)
+        elif unknown_notice:
+            messagebox.showwarning("전송 결과 확인 필요", unknown_notice)
 
         if getattr(self, "_close_requested", False):
             # A send completion can race with an independently active PC

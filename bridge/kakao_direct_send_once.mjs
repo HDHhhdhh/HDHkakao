@@ -3,10 +3,11 @@
  * tested without starting the long-lived stdin/stdout bridge.
  */
 
-function unknownOutcome() {
+function unknownOutcome(reason) {
   const error = new Error("KakaoTalk direct send outcome is unknown");
   error.code = "send_outcome_unknown";
   error.responseFailureKind = "transient_or_unknown";
+  error.receiptReason = reason;
   return error;
 }
 
@@ -33,7 +34,7 @@ export function validateSendReceipt(result, chatId, LongType) {
   const logId = positiveLongString(result?.log_id, LongType);
   if (result?.success !== true || result?.status_code !== 0 || result?.chat_id !== chatId ||
       !logId || !Number.isSafeInteger(result?.sent_at) || result.sent_at <= 0) {
-    throw unknownOutcome();
+    throw unknownOutcome("write_receipt_invalid");
   }
   return { success: true, status_code: 0, chat_id: chatId, log_id: logId, sent_at: result.sent_at };
 }
@@ -43,25 +44,25 @@ export async function sendWriteOnce(session, LongType, chatId, text) {
   try {
     response = await session.sendMessage(LongType.fromString(chatId), text);
   } catch {
-    throw unknownOutcome();
+    throw unknownOutcome("write_request_error");
   }
 
   // LocoConnection correlates packet IDs; also require the matching method.
   // A zero packet status alone is not a message receipt: body.status can
   // reject the request, and an empty body must never become a green result.
   if (response?.method !== "WRITE" || !Number.isInteger(response.statusCode) || response.statusCode === -1) {
-    throw unknownOutcome();
+    throw unknownOutcome(response?.statusCode === -1 ? "write_connection_lost" : "write_reply_invalid");
   }
   if (response.statusCode !== 0) throw serverRejected(response.statusCode);
   const body = response.body;
-  if (!body || typeof body !== "object" || Array.isArray(body)) throw unknownOutcome();
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw unknownOutcome("write_body_missing");
   if (Object.hasOwn(body, "status")) {
-    if (!Number.isSafeInteger(body.status) || body.status === -1) throw unknownOutcome();
+    if (!Number.isSafeInteger(body.status) || body.status === -1) throw unknownOutcome("write_body_status_unknown");
     if (body.status !== 0) throw serverRejected(body.status);
   }
   if (Object.hasOwn(body, "error") ||
       (Object.hasOwn(body, "chatId") && positiveLongString(body.chatId, LongType) !== chatId)) {
-    throw unknownOutcome();
+    throw unknownOutcome("write_body_conflict");
   }
   // This confirms a well-formed server ACK, not recipient delivery or read.
   return validateSendReceipt({

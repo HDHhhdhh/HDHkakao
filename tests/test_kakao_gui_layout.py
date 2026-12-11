@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, timedelta
 from itertools import combinations
 from pathlib import Path
 import platform
@@ -19,8 +20,9 @@ import unittest
 from unittest.mock import patch
 
 from kakao_direct import DirectKakaoConfig
-from kakao_sender import DEFAULT_CONFIG
-from kakao_sender_gui import KakaoSenderApp
+from kakao_sender import DEFAULT_CONFIG, MessageRow
+from kakao_send_run import SendRunCompleted, SendRunProgress, SendRunResult, SendRunSupervisor
+from kakao_sender_gui import KakaoSenderApp, main
 
 
 @contextmanager
@@ -159,6 +161,7 @@ class GuiLayoutTests(unittest.TestCase):
         self.addCleanup(lambda: self.assertEqual(self.blocked, [], "a layout interaction attempted an external action"))
         self.app.rows = []
         self.app.results = []
+        self.app._preview_results_by_row = {}
         self.app.undo_stack = []
         self.app.file_path = None
         self.app.file_var.set("선택된 파일 없음")
@@ -211,6 +214,31 @@ class GuiLayoutTests(unittest.TestCase):
         self.assertEqual(button.cget("style"), "Accent.TButton")
         self.assertEqual(button.cget("text"), "발송 시작")
         self.assertTrue(button.instate(["disabled"]))  # Empty roster.
+
+    def test_launch_opens_downloads_with_csv_selected_and_can_be_cancelled(self):
+        app = self.app
+        for choice in ("", str(self.document)):
+            with (
+                self.subTest(selected=bool(choice)),
+                patch("kakao_sender_gui.default_downloads_dir", return_value=self.document.parent),
+                patch("kakao_sender_gui.filedialog.askopenfilename", return_value=choice) as picker,
+            ):
+                with patch("kakao_sender_gui.KakaoSenderApp", return_value=app), patch.object(app, "mainloop"):
+                    main()
+                picker.assert_not_called()
+                app.update_idletasks()
+                picker.assert_called_once()
+                self.assertIs(picker.call_args.kwargs["parent"], app)
+                self.assertEqual(picker.call_args.kwargs["initialdir"], str(self.document.parent))
+                self.assertEqual(picker.call_args.kwargs["filetypes"][0], ("CSV", "*.csv"))
+                if not choice:
+                    self.assertEqual(self.pending_documents, [])
+                    self.assertEqual(app.rows, [])
+                else:
+                    request = self.pending_documents.pop()
+                    self.assertEqual(request.path, self.document)
+                    app.cancel_document_load()
+                    app.handle_document_load_result((request.token, None, None))
 
     def test_early_file_selection_and_pending_match_block_both_send_entries(self):
         app = self.app
@@ -288,6 +316,118 @@ class GuiLayoutTests(unittest.TestCase):
         with patch("kakao_sender_gui.simpledialog.askstring", return_value=" 새 연락처 "):
             app.register_contact_button.invoke()
         app.open_manual_chat_mapping.assert_called_once_with(target_names=("새 연락처",))
+
+    def finish_synthetic_run(self, indexes, statuses, *, scheduled=False, error=None, metadata=None):
+        app = self.app
+        supervisor = SendRunSupervisor(lambda event: None)
+        app.active_run = supervisor
+        app._active_preview_rows = tuple((index, app.rows[index]) for index in indexes)
+        app._active_preview_schedule_indexes = set(indexes) if scheduled else set()
+        app._active_journal_rows = tuple((index, app.rows[index].row_number) for index in indexes)
+        app.refresh_primary_action_visual()
+        self.assertTrue(app.clear_success_button.instate(["disabled"]))
+        if error:
+            app.handle_send_run_event(SendRunProgress(supervisor.run_id, "error", error))
+        results = tuple(SendRunResult({
+            "row_index": index, "row": app.rows[index].row_number, "chat_name": app.rows[index].chat_name,
+            "status": status, "detail": "fixture", "transport": "scheduled" if scheduled else "direct",
+            **(metadata or {}).get(index, {}),
+        }) for index, status in statuses)
+        completed = SendRunCompleted(supervisor.run_id, results)
+        with patch("kakao_gui_feedback.write_log", return_value=self.document):
+            app.finish_send_run(completed)
+        return completed
+
+    def test_clear_six_after_reservation_stop_and_resume_at_eighth_csv_row(self):
+        app = self.app
+        original = self.document.read_bytes()
+        due = (datetime.now() + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+        rows = tuple(MessageRow(index + 2, "같은 대화방", "fixture", scheduled_at=due + timedelta(minutes=5 * index))
+                     for index in range(17))
+        app.apply_loaded_document(SimpleNamespace(source_path=self.document, rows=rows))
+        statuses = [(index, "schedule_acknowledged") for index in range(6)]
+        completed = self.finish_synthetic_run(range(17), statuses + [(6, "stopped")], scheduled=True)
+        self.assertIn("예약 접수 6건 · 제출 전 중단 1건 · 미시도 10건", app.status_var.get())
+        self.assertEqual(app.clear_success_button.cget("text"), "성공한 행 비우기 (6)")
+        app.tree.selection_set("3", "8")
+        app.clear_success_button.invoke()
+        self.assertEqual(app.rows, list(rows[6:]))
+        self.assertEqual(app.tree.selection(), ("2",))
+        self.assertEqual(app.tree.set("0", "status"), "예약 중단")
+        self.assertEqual(app.results[0]["row_index"], 0)
+        self.assertEqual(app.filtered_rows(), list(enumerate(rows[6:])))
+        request = app.build_send_run_request(app.filtered_rows())
+        self.assertEqual(request.recovery_sources, tuple((i, str(completed.run_id), i + 6) for i in range(11)))
+        self.assertEqual(self.document.read_bytes(), original)
+        self.assertTrue(app.clear_success_button.instate(["disabled"]))
+        app.clear_success_button.invoke()
+        self.assertEqual(len(app.undo_stack), 1)
+        app.undo_preview_change()
+        self.assertEqual(app.rows, list(rows))
+        self.assertEqual(app.tree.set("0", "status"), "예약 접수")
+        self.assertEqual(app.filtered_rows(), list(enumerate(rows))[6:])
+        app.apply_loaded_document(SimpleNamespace(source_path=self.document, rows=rows))
+        app.finish_send_run(completed)
+        self.assertTrue(app.clear_success_button.instate(["disabled"]))
+
+    def test_partial_stop_offers_cleanup_after_releasing_preview(self):
+        app = self.app
+        original = self.document.read_bytes()
+        rows = tuple(MessageRow(index+2, '같은 방', str(index)) for index in range(9))
+        app.apply_loaded_document(SimpleNamespace(source_path=self.document, rows=rows))
+        statuses = [(index, "schedule_acknowledged") for index in range(6)]
+        def accept(title, message, **kwargs):
+            self.assertIsNone(app.active_run)
+            self.assertIn("테스트 중단", message)
+            self.assertIn("성공한 6건", message)
+            return True
+        with patch("kakao_gui_feedback.messagebox.askyesno", side_effect=accept) as ask, \
+             patch("kakao_gui_feedback.messagebox.showerror") as legacy:
+            self.finish_synthetic_run(range(9), statuses + [(6, "stopped")], scheduled=True, error="테스트 중단")
+        ask.assert_called_once()
+        legacy.assert_not_called()
+        self.assertEqual(app.rows, list(rows[6:]))
+        self.assertEqual(self.document.read_bytes(), original)
+        app.undo_preview_change()
+        self.assertEqual(app.rows, list(rows))
+
+    def test_clear_preserves_unconfirmed_rows_and_receipts_from_earlier_selection(self):
+        app = self.app
+        rows = tuple(MessageRow(index + 2, "동일 이름", str(index)) for index in range(8))
+        app.apply_loaded_document(SimpleNamespace(source_path=self.document, rows=rows))
+        self.finish_synthetic_run(range(7), [
+            (0, "direct_sent"), (1, "pasted"), (2, "unknown"),
+            (3, "error"), (4, "sent"), (5, "skipped"), (6, "stopped"),
+        ])
+        self.finish_synthetic_run([7], [(7, "direct_sent")])
+        self.assertEqual(app.clear_success_button.cget("text"), "성공한 행 비우기 (3)")
+        app.clear_success_button.invoke()
+        self.assertEqual([row.row_number for row in app.rows], [3, 4, 5, 7, 8])
+        self.assertEqual(app.tree.set("1", "status"), "확인 필요")
+        self.assertNotIn(rows[2], [row for _, row in app.filtered_rows([0, 1, 2, 3, 4])])
+
+    def test_partial_direct_run_clears_successes_and_keeps_retryable_rows(self):
+        app = self.app
+        original = self.document.read_bytes()
+        rows = tuple(MessageRow(index + 2, "같은 방", str(index)) for index in range(5))
+        app.apply_loaded_document(SimpleNamespace(source_path=self.document, rows=rows))
+        completed = self.finish_synthetic_run(range(5), [
+            (0, "direct_sent"), (1, "unknown"), (2, "error"),
+            (3, "direct_sent"), (4, "stopped"),
+        ], metadata={
+            1: {"failure_stage": "direct", "retry_transport": "none"},
+            2: {"failure_stage": "direct", "retry_transport": "macro"},
+            4: {"failure_stage": "direct_batch_not_attempted", "retry_transport": "none"},
+        })
+        self.assertEqual(app.rows, [rows[1], rows[2], rows[4]])
+        self.assertEqual(app.tree.set("0", "status"), "확인 필요")
+        selected = app.filtered_rows()
+        self.assertEqual(selected, [(1, rows[2]), (2, rows[4])])
+        self.assertEqual(app.build_send_run_request(selected).recovery_sources,
+                         ((1, str(completed.run_id), 2), (2, str(completed.run_id), 4)))
+        self.assertEqual(self.document.read_bytes(), original)
+        app.undo_preview_change()
+        self.assertEqual(app.rows, list(rows))
 
     @staticmethod
     def descendants(widget):
@@ -489,7 +629,8 @@ class GuiLayoutScalingTests(unittest.TestCase):
                                 fixture.app.show_sidebar_tab(tab)
                                 fixture.app.update()
                                 audit.assert_controls_accessible()
-                                for name in ("tree", "log_frame", "start_button", "stop_button", "screen_use_stop_button"):
+                                for name in ("tree", "log_frame", "start_button", "stop_button", "screen_use_stop_button",
+                                             "clear_success_button"):
                                     audit.assert_inside(getattr(fixture.app, name))
                                 if tab == "settings":
                                     audit.assert_inside(fixture.app.settings_panel)

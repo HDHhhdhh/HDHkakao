@@ -373,6 +373,7 @@ class HubRecoveryTests(unittest.TestCase):
                 journal = RunJournal(Path(directory) / "journal.sqlite3")
                 self.configure_runtime(app, journal)
                 app.common_schedule_var.set(False)
+                app.continue_error_var.set(False)
                 request = app.build_send_run_request(list(enumerate(app.rows)))
                 bridge = Mock()
                 bridge.send_message.side_effect = failure

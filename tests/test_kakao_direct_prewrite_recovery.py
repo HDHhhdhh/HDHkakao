@@ -95,9 +95,9 @@ def test_persistent_prewrite_failure_is_bounded_and_every_unsent_row_is_resumabl
     for bridge in created: bridge.close.assert_called_once()
 
 
-@pytest.mark.parametrize("error", [DirectSendUnknownError(),DirectSendError(code="session_acquire_failed"),
+@pytest.mark.parametrize("error", [DirectSendError(code="session_acquire_failed"),
                                    DirectSendNotStartedError(cause_code="login_rejected")])
-def test_ambiguous_legacy_or_terminal_errors_never_create_another_connection(error):
+def test_legacy_or_terminal_acquisition_errors_never_create_another_connection(error):
     bridge=Mock()
     bridge.send_message.side_effect=error
     factory=Mock(return_value=bridge)

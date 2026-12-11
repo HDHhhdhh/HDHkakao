@@ -198,7 +198,7 @@ from kakao_gui_constants import (
     SCREEN_USE_ACK_TIMEOUT_SECONDS,
     SCREEN_USE_POLL_MS,
     SEARCH_EMPTY_STATUS,
-    SUCCESS_RESULT_STATUSES,
+    CLEARABLE_RESULT_STATUSES,
     UNBOUNDED_WINDOW_SIZE,
     VK_ESCAPE,
     VK_SHIFT
@@ -487,7 +487,7 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         self.started_at: float | None = None
         self.run_row_indexes: list[int] | None = None
         self.run_total = 0
-        self.undo_stack: list[list[MessageRow]] = []
+        self.undo_stack: list[tuple[list[MessageRow], int | None]] = []
         self.cell_editor: ttk.Entry | None = None
         self.cell_editor_info: dict[str, Any] | None = None
         self.layout_after_id: str | None = None
@@ -711,6 +711,15 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         edit_block = self.action_block("edit")
         retry_indexes = macro_retry_result_indexes(self.results, self.rows)
         retry_block = self.action_block("retry", retry_indexes)
+        clear_button = state.get("clear_success_button")
+        if clear_button is not None:
+            count = len(self.clearable_row_indexes())
+            blocked = bool(edit_block or state.get("_auto_match_loading") or not count)
+            appearance = (count, blocked)
+            if state.get("_clear_success_appearance") != appearance:
+                self._clear_success_appearance = appearance
+                clear_button.configure(text=f"성공한 행 비우기 ({count})")
+                clear_button.state(["disabled"] if blocked else ["!disabled"])
         stoppable = any((state.get("_document_loading"), state.get("_auto_match_waiting_to_send"),
                          state.get("active_run") is not None)) and not state.get("_close_requested")
         presentation = (send_block, open_block, mapping_block, register_block, edit_block,
@@ -818,8 +827,16 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         self.preview_add_button.grid(row=0, column=1, padx=(6, 0))
         ttk.Button(header, text="행 편집", command=self.edit_selected_row, style="Compact.TButton").grid(row=0, column=2, padx=(6, 0))
         ttk.Button(header, text="검색", command=self.open_search_bar, style="Compact.TButton").grid(row=0, column=3, padx=(6, 0))
-        self.route_summary_label = KoreanLabel(header, textvariable=self.route_summary_var, style="SurfaceMuted.TLabel")
-        self.route_summary_label.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(4, 7))
+        preview_summary = ttk.Frame(header, style="Surface.TFrame")
+        preview_summary.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(4, 7))
+        preview_summary.columnconfigure(0, weight=1)
+        self.clear_success_button = ttk.Button(
+            preview_summary, text="성공한 행 비우기 (0)", command=self.clear_successful_rows,
+            style="Compact.TButton", state="disabled",
+        )
+        self.clear_success_button.grid(row=0, column=1, padx=(6, 0), sticky="e")
+        self.route_summary_label = KoreanLabel(preview_summary, textvariable=self.route_summary_var, style="SurfaceMuted.TLabel")
+        self.route_summary_label.grid(row=0, column=0, sticky="ew")
         self.search_frame = ttk.Frame(preview_frame, style="Surface.TFrame")
         self.search_frame.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         self.search_frame.columnconfigure(1, weight=1)
@@ -1091,7 +1108,8 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         self._configure_layout_widget(self.screen_use_state_label, wraplength=max(320, width - self.screen_use_stop_button.winfo_reqwidth() - 78))
         self._configure_layout_widget(self.status_label, wraplength=max(400, width - 70))
         self._configure_layout_widget(self.summary_label, wraplength=max(300, width - 360))
-        self._configure_layout_widget(self.route_summary_label, wraplength=max(260, width - sidebar_width - 90))
+        summary_width = width - sidebar_width - self.clear_success_button.winfo_reqwidth() - 100
+        self._configure_layout_widget(self.route_summary_label, wraplength=max(100, summary_width))
         for label_name in ("attachment_help", "attachment_drop_hint"):
             self._configure_layout_widget(getattr(self, label_name), wraplength=sidebar_width - 34)
         settings_wrap = sidebar_width - self.settings_scrollbar.winfo_reqwidth() - 28
@@ -1615,13 +1633,17 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
 
 
 
-    def select_file(self) -> None:
+    def select_file(self, *, csv_first: bool = False) -> None:
         if self.document_change_locked():
             return
+        combined = ("CSV 또는 XLSX", "*.csv *.xlsx")
+        csv_files = ("CSV", "*.csv")
+        formats = (csv_files, combined) if csv_first else (combined, csv_files)
         path = filedialog.askopenfilename(
+            parent=self,
             title="발송 파일 선택",
             initialdir=str(default_downloads_dir()),
-            filetypes=(("CSV 또는 XLSX", "*.csv *.xlsx"), ("CSV", "*.csv"), ("Excel", "*.xlsx"), ("모든 파일", "*.*")),
+            filetypes=(*formats, ("Excel", "*.xlsx"), ("모든 파일", "*.*")),
         )
         if not path:
             return
@@ -1688,10 +1710,10 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         self.rows = list(document.rows)
         self._restored_retry_only = False
         self._recovery_of = None
-        self._recovery_source_indexes = {}
         self._recovery_sources_by_number = {}
         self._recovery_retry_records_by_number = {}
         self._last_run_sources_by_number = {}
+        self._preview_results_by_row = {}
         self.results = []
         self._progress_results = {}
         self._running_row_indexes = set()
@@ -1724,25 +1746,70 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
     def preview_edit_locked(self) -> bool:
         return bool(self.action_block("edit"))
 
-    def push_undo_snapshot(self) -> None:
-        self.undo_stack.append(list(self.rows))
+    def push_undo_snapshot(self, *, start_at: int | None = None) -> None:
+        self.undo_stack.append((list(self.rows), start_at))
         if len(self.undo_stack) > 30:
             self.undo_stack.pop(0)
 
-    def reset_preview_results(self) -> None:
+    def preview_result_records(self) -> list[dict[str, Any]]:
         # Row numbers survive edits, deletion and undo. Preserve each restored
         # row's durable origin instead of silently detaching it on an edit.
         retry_records = self.__dict__.get("_recovery_retry_records_by_number", {})
-        self.results = [dict(retry_records[row.row_number], row_index=index,
-                             chat_name=row.chat_name, attachments=row.attachment_count)
-                        for index, row in enumerate(self.rows) if row.row_number in retry_records]
+        records_by_row = self.__dict__.get("_preview_results_by_row", {})
+        results = []
+        for index, row in enumerate(self.rows):
+            record = records_by_row.get(row, retry_records.get(row.row_number))
+            if record is not None:
+                results.append(dict(record, row_index=index, chat_name=row.chat_name,
+                                    attachments=row.attachment_count))
+        return results
+
+    def reset_preview_results(self) -> None:
+        self.results = self.preview_result_records()
         self._progress_results = {}
         self._running_row_indexes = set()
-        self._restored_retry_only = bool(self.results)
+        retry_records = self.__dict__.get("_recovery_retry_records_by_number", {})
+        self._restored_retry_only = any(row.row_number in retry_records for row in self.rows)
         self.run_total = len(self.rows) if self.results else 0
         self.run_row_indexes = None
         self.progress_var.set(0)
         self.update_summary()
+
+    def clearable_row_indexes(self) -> set[int]:
+        records = self.__dict__.get("_preview_results_by_row", {})
+        return {index for index, row in enumerate(self.rows)
+                if records.get(row, {}).get("status") in CLEARABLE_RESULT_STATUSES
+                and not records[row].get("partial")}
+
+    def clear_successful_rows(self) -> None:
+        if self.preview_edit_locked() or self.__dict__.get("_auto_match_loading"):
+            return
+        removed = self.clearable_row_indexes()
+        if not removed:
+            return
+        selected = set(self.selected_row_indexes())
+        kept = [(index, row) for index, row in enumerate(self.rows) if index not in removed]
+        selection = [str(new) for new, (old, _) in enumerate(kept) if old in selected]
+        try:
+            start_at = max(1, int(self.start_at_var.get() or 1))
+        except (ValueError, tk.TclError):
+            start_at = 1
+        removed_before_start = sum(index < start_at - 1 for index in removed)
+        self.push_undo_snapshot(start_at=start_at if removed_before_start else None)
+        self.rows = [row for _, row in kept]
+        if removed_before_start:
+            self.start_at_var.set(start_at - removed_before_start)
+        message = f"성공 {len(removed)}건을 미리보기에서 비웠습니다. 남은 행 {len(self.rows)}건"
+        self.finish_preview_mutation(message)
+        if selection:
+            self.tree.selection_set(*selection)
+            self.tree.focus(selection[0])
+            self.tree.see(selection[0])
+        elif self.rows:
+            self.tree.selection_set("0")
+            self.tree.focus("0")
+            self.tree.see("0")
+        self.status_var.set(message)
 
     def refresh_preview_count(self) -> None:
         source = self.file_path.name if self.file_path else "편집 중"
@@ -2311,6 +2378,7 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         self.cancel_cell_edit()
         self.reset_preview_results()
         self.populate_table()
+        self.render_saved_row_statuses()
         self.refresh_preview_count()
         if select_index is not None and self.rows:
             select_index = max(0, min(select_index, len(self.rows) - 1))
@@ -2396,7 +2464,9 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         if not self.undo_stack:
             self.log("편집", "되돌릴 변경이 없습니다.")
             return "break"
-        self.rows = self.undo_stack.pop()
+        self.rows, start_at = self.undo_stack.pop()
+        if start_at is not None:
+            self.start_at_var.set(start_at)
         self.finish_preview_mutation("마지막 미리보기 변경을 되돌렸습니다.", 0)
         return "break"
 
@@ -2628,6 +2698,25 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
             else:
                 self.tree.see(item_id)
 
+    def render_saved_row_statuses(self) -> None:
+        labels = {"sent": "전송", "pasted": "붙여넣음", "direct_sent": "직접 전송",
+                  "scheduled": "예약", "schedule_acknowledged": "예약 접수",
+                  "unknown": "확인 필요", "error": "오류", "skipped": "건너뜀", "stopped": "중지"}
+        for record in self.results:
+            index = record["row_index"]
+            item_id = str(index)
+            status = labels.get(record["status"], "대기")
+            if record.get("transport") == "scheduled":
+                status = {"stopped": "예약 중단", "unknown": "예약 확인 필요"}.get(record["status"], status)
+            elif record.get("transport") == "excluded":
+                status = "매칭 실패"
+            elif record.get("failure_stage") in {"direct_prewrite", "direct_batch_not_attempted"}:
+                status = "미시도"
+            if self.tree.exists(item_id):
+                self.tree.set(item_id, "status", status)
+                self.tree.item(item_id, tags=(row_status_tag(status),))
+                self.__dict__.setdefault("_preview_status_dirty", set()).add(item_id)
+
     def reset_run_preview_statuses(self, selected: Iterable[tuple[int, MessageRow]]) -> None:
         """Clear previous run colors before the new run can publish results."""
         tree = self.__dict__.get("tree")
@@ -2642,11 +2731,16 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
                 self.__dict__.setdefault("_preview_status_dirty", set()).add(item_id)
 
     def filtered_rows(self, row_indexes: list[int] | None = None) -> list[tuple[int, MessageRow]]:
+        records = self.__dict__.get("_preview_results_by_row", {})
+        blocked = CLEARABLE_RESULT_STATUSES | {"unknown"}
         if row_indexes is not None:
-            return [(index, self.rows[index]) for index in row_indexes if 0 <= index < len(self.rows)]
-        rows = list(enumerate(self.rows))
-        start_at = max(1, int(self.start_at_var.get() or 1))
-        rows = rows[start_at - 1 :]
+            rows = [(index, self.rows[index]) for index in row_indexes if 0 <= index < len(self.rows)]
+        else:
+            start_at = max(1, int(self.start_at_var.get() or 1))
+            rows = list(enumerate(self.rows))[start_at - 1 :]
+        rows = [(index, row) for index, row in rows if records.get(row, {}).get("status") not in blocked]
+        if row_indexes is not None:
+            return rows
         limit = int(self.limit_var.get() or 0)
         if self.test_one_var.get():
             limit = 1
@@ -3071,6 +3165,11 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         )
         supervisor = SendRunSupervisor(lambda event: self.post("run_event", event))
         self.active_run = supervisor
+        self._active_preview_rows = request.selected
+        self._active_preview_schedule_indexes = {
+            index for index, row in request.selected
+            if send_mode == "normal" and schedule_datetime_for_row(row, request.common_schedule) is not None
+        }
         self._active_send_mode = send_mode
         self.stop_event = supervisor.cancel_event
         self.results = []
@@ -3099,6 +3198,8 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         except RuntimeError as exc:
             self.worker = None
             self.active_run = None
+            self.__dict__.pop("_active_preview_rows", None)
+            self.__dict__.pop("_active_preview_schedule_indexes", None)
             self.run_row_indexes = None
             self.started_at = None
             self.restore_send_controls()
@@ -3306,8 +3407,8 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
             send_mode=send_mode,
             source_path=str(self.file_path) if self.__dict__.get("file_path") else None,
             recovery_of=self.__dict__.get("_recovery_of"),
-            recovery_rows=tuple((i, self.__dict__.get("_recovery_source_indexes", {})[i])
-                                for i, _ in selected if i in self.__dict__.get("_recovery_source_indexes", {})),
+            recovery_rows=tuple((i, sources[row.row_number][1]) for i, row in selected
+                                if row.row_number in sources and sources[row.row_number][0] == self.__dict__.get("_recovery_of")),
             recovery_sources=tuple((i, *sources[row.row_number]) for i, row in selected if row.row_number in sources),
         )
 
@@ -3458,6 +3559,7 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
             native_schedule_factory=lambda options, run_context: NativeScheduleSession(
                 SCHEDULE_JOURNAL_PATH, LOG_DIR / 'reservations' / str(run_context.run_id),
                 cancel_event=run_context.cancel_event,
+                chat_mappings=request.chat_mappings,
                 on_capacity=lambda view: run_context.emit('schedule_capacity', view)),
         ))
         service.execute(request, context)
@@ -3675,6 +3777,7 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
 
 def main() -> None:
     app = KakaoSenderApp()
+    app.after_idle(lambda: app.select_file(csv_first=True))
     app.mainloop()
 
 

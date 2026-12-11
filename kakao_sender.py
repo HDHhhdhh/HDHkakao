@@ -251,6 +251,10 @@ class MacroSendCancelled(RuntimeError):
     """The screen operation stopped before a message was dispatched."""
 
 
+class ScheduleDraftConflictError(FocusSafetyError):
+    """A reservation form contains input whose origin could not be verified."""
+
+
 class ScheduleNotSubmittedError(FocusSafetyError):
     """The reservation failed before any registration input was dispatched."""
 
@@ -2248,7 +2252,8 @@ def _command_send_locked(args: argparse.Namespace) -> int:
 
     pyautogui = require_pyautogui()
     pyautogui.PAUSE = args.pause
-    countdown(args.countdown, "Starting")
+    if scheduled_count != len(rows):
+        countdown(args.countdown, "Starting")
 
     results: list[dict[str, Any]] = []
     stopped = False

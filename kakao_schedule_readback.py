@@ -18,6 +18,31 @@ class ScheduleReadbackError(ValueError):
     pass
 
 
+def time_field_point(image, field: str) -> tuple[float, float]:
+    """Locate a clickable glyph in the cropped Korean time field."""
+    # Exclude the cell border. The colon is two short, separated stacks of
+    # ink between the hour and the two minute digits.
+    y0 = round(image.height * .25)
+    band = image.crop((0, y0, image.width, round(image.height * .75))).convert("L")
+    ink = band.point(lambda value: 255 if value < 140 else 0)
+    spans = [match.span() for match in re.finditer(b"\x01+", bytes(ink.getprojection()[0]))]
+    candidates = []
+    for i, (left, right) in enumerate(spans):
+        if i < 2 or not 1 <= len(spans) - i - 1 <= 2:
+            continue
+        glyph = ink.crop((left, 0, right, ink.height))
+        dots = list(re.finditer(b"\x01+", bytes(glyph.getprojection()[1])))
+        if len(dots) == 2 and all(.4 <= (dot.end() - dot.start()) / glyph.width <= 2.5 for dot in dots):
+            candidates.append(i)
+    if len(candidates) != 1:
+        raise ScheduleReadbackError("예약 시각의 시·분 구분점을 찾지 못했습니다.")
+    colon = candidates[0]
+    index = {"ampm": 0, "hour": colon - 1, "minute": colon + 1}[field]
+    left, right = spans[index]
+    _, top, _, bottom = ink.crop((left, 0, right, ink.height)).getbbox()
+    return (left + right - 1) / 2, y0 + (top + bottom - 1) / 2
+
+
 @dataclass(frozen=True)
 class ScheduleFormReadback:
     chat_name: str
@@ -40,7 +65,7 @@ def _region_text(result: OcrResult, region: tuple[float, float, float, float]) -
     return " ".join(word.text for word in sorted(words, key=lambda w: w.rect.x))
 
 
-def read_schedule_form(result: OcrResult) -> ScheduleFormReadback:
+def read_schedule_form(result: OcrResult, *, require_recipient: bool = True) -> ScheduleFormReadback:
     if not 0.57 <= result.width / result.height <= 0.67:
         raise ScheduleReadbackError("예약 입력창만 잘라낸 이미지가 필요합니다.")
     recipient = _region_text(result, (0.17, 0.65, 0.96, 0.715)).strip()
@@ -51,8 +76,10 @@ def read_schedule_form(result: OcrResult) -> ScheduleFormReadback:
     # for that fixed separator. Keep period/hour/minute mandatory and exact;
     # only accept observed punctuation variants between the numeric fields.
     time_match = re.fullmatch(r"(오전|오후)([0-9]{1,2})[:·•.]+([0-9]{2})", time_text)
-    if not recipient or date_match is None or time_match is None:
-        raise ScheduleReadbackError("예약창의 대화명·날짜·오전/오후·시각을 모두 읽지 못했습니다.")
+    if date_match is None or time_match is None:
+        raise ScheduleReadbackError("예약창의 날짜·오전/오후·시각을 모두 읽지 못했습니다.")
+    if require_recipient and not recipient:
+        raise ScheduleReadbackError("예약창의 대화명을 읽지 못했습니다.")
     hour, minute = int(time_match[2]), int(time_match[3])
     if not 1 <= hour <= 12 or minute not in range(0, 60, 5):
         raise ScheduleReadbackError("예약창에서 읽은 시각이 올바르지 않습니다.")
@@ -65,12 +92,12 @@ def read_schedule_form(result: OcrResult) -> ScheduleFormReadback:
 
 
 def verify_schedule_form(
-    result: OcrResult, *, chat_name: str, scheduled_at: datetime,
+    result: OcrResult, *, chat_name: str | None, scheduled_at: datetime,
     expected_body: str, actual_body: str,
 ) -> ScheduleFormReadback:
     """Verify OCR fields plus exact native text readback; never infer success."""
-    observed = read_schedule_form(result)
-    if _compact(observed.chat_name) != _compact(chat_name):
+    observed = read_schedule_form(result, require_recipient=chat_name is not None)
+    if chat_name is not None and _compact(observed.chat_name) != _compact(chat_name):
         raise ScheduleReadbackError("예약창의 대화명이 CSV 대상과 다릅니다.")
     if observed.scheduled_at != scheduled_at:
         raise ScheduleReadbackError("예약창의 날짜 또는 시각이 CSV 예약일시와 다릅니다.")

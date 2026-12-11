@@ -2,15 +2,17 @@
 from datetime import datetime
 from pathlib import Path
 import threading
+from kakao_mapping_policy import resolve_chat_mapping
 
 from kakao_schedule_capacity import ScheduleCapacity
 from kakao_schedule_journal import ScheduleJournal, reservation_key
-from kakao_sender import (ScheduleRegistrationResult, ScheduleNotSubmittedError,
+from kakao_sender import (ScheduleRegistrationResult, ScheduleNotSubmittedError, ScheduleDraftConflictError,
                           MacroSendUnknownError, MacroSendCancelled, validate_schedule_row)
 
 
 class NativeScheduleSession:
-    def __init__(self, journal, output, *, cancel_event=None, driver_factory=None, on_capacity=None, clock=datetime.now):
+    def __init__(self, journal, output, *, cancel_event=None, driver_factory=None, on_capacity=None, clock=datetime.now,
+                 chat_mappings=()):
         self.journal = journal if isinstance(journal, ScheduleJournal) else ScheduleJournal(journal)
         self.capacity = ScheduleCapacity(self.journal.path)
         self.output = Path(output)
@@ -18,6 +20,7 @@ class NativeScheduleSession:
         self.driver_factory = driver_factory
         self.on_capacity = on_capacity
         self.clock = clock
+        self.chat_mappings = dict(chat_mappings)
         self._driver = None
         self.initialized = False
         self.rows = []
@@ -32,7 +35,10 @@ class NativeScheduleSession:
             if factory is None:
                 from kakao_native_schedule import NativeScheduleDriver
                 factory = NativeScheduleDriver
-            self._driver = factory(self.output, cancel_event=self.cancel_event)
+            options = {"cancel_event": self.cancel_event}
+            if self.chat_mappings:
+                options["known_chat_ids"] = tuple(self.chat_mappings.values())
+            self._driver = factory(self.output, **options)
         return self._driver
 
     def check(self):
@@ -71,9 +77,7 @@ class NativeScheduleSession:
         self.refresh_capacity()
         self.capacity.ensure_capacity(len(pending), self.clock())
         if pending:
-            # Only a draft with an exact source body/recipient can be discarded
-            # and prepared again. An unrelated open draft always blocks us.
-            self.driver.dismiss_matching_draft(self.rows)
+            self.driver.check_no_open_draft()
         self.initialized = True
         return pending
 
@@ -100,7 +104,9 @@ class NativeScheduleSession:
                 raise RuntimeError('예약 묶음의 사전 검사를 먼저 수행해야 합니다.')
             self.journal.assert_safe_to_submit(row)
             self.capacity.ensure_capacity(1, self.clock())
-            chat, form, image = self.driver.prepare(row)
+            chat_id = resolve_chat_mapping(self.chat_mappings, row.chat_name)
+            chat, form, image = (self.driver.prepare(row, expected_chat_id=chat_id) if chat_id
+                                 else self.driver.prepare(row))
             self.check()
             self.capacity.claim(reservation_key(row), row.scheduled_at, self.clock())
             claimed = True
@@ -109,39 +115,34 @@ class NativeScheduleSession:
             if not result.acknowledged and not result.verified:
                 raise RuntimeError('새 예약 접수 완료 알림이 기록되지 않았습니다. 재등록하지 않습니다.')
             self.publish_capacity()
-            try:
-                self.check()
-                self.driver.close_registered_chat(chat, expected_chat_name=row.chat_name)
-            except (Exception, KeyboardInterrupt) as cleanup_error:
-                # Registration is already durable. A close failure must not
-                # relabel it as unknown or permit replay of the completed row.
-                self._cleanup_error = str(cleanup_error) or type(cleanup_error).__name__
-                if isinstance(cleanup_error, (MacroSendCancelled, InterruptedError, KeyboardInterrupt)):
-                    self.cancel_event.set()
-                return ScheduleRegistrationResult(result.verified,
-                    result.detail+' 예약 접수 후 대화창 정리에서 중단했습니다: '+self._cleanup_error,
-                    result.acknowledged, self._cleanup_error)
+            self.check()
+            self.driver.close_registered_chat(chat, expected_chat_name=row.chat_name)
             return result
         except BaseException as error:
-            if self.journal.safe_to_submit(row):
+            record = self.journal.get(row)
+            if record.state in ('acknowledged', 'verified'):
+                # Errors after the receipt cannot downgrade a known outcome.
+                self._cleanup_error = str(error) or type(error).__name__
+                if isinstance(error, (MacroSendCancelled, InterruptedError, KeyboardInterrupt)):
+                    self.cancel_event.set()
+                result = self.result(row)
+                return ScheduleRegistrationResult(
+                    result.verified, result.detail + ' 예약 접수 후 정리에서 중단했습니다: ' + self._cleanup_error,
+                    result.acknowledged, self._cleanup_error,
+                )
+            if record.safe_to_submit:
                 if claimed:
                     self.capacity.release_claim(reservation_key(row))
                 self.journal.mark_rejected_before_submit(row, evidence={'error': str(error)})
                 if isinstance(error, (MacroSendCancelled, KeyboardInterrupt, InterruptedError)):
                     self.cancel_event.set()
                     raise MacroSendCancelled(str(error)) from error
-                if self._driver is not None and not self.cancel_event.is_set():
-                    try:
-                        self.driver.discard_owned_draft()
-                    except (MacroSendCancelled, KeyboardInterrupt, InterruptedError) as cancelled:
-                        self.cancel_event.set()
-                        raise MacroSendCancelled(str(cancelled)) from cancelled
-                    except Exception:
-                        # Keep the original pre-submit evidence even when cleanup
-                        # cannot safely close the draft. The next run identifies it.
-                        pass
-                raise ScheduleNotSubmittedError('native_prepare', error) from error
-            if self.journal.get(row).state == 'submitting':
+                draft_conflict = isinstance(error, ScheduleDraftConflictError)
+                # The user may need the prepared form to review or complete
+                # this row. Never confirm a discard on a failed registration.
+                stage = 'native_draft_conflict' if draft_conflict else 'native_prepare'
+                raise ScheduleNotSubmittedError(stage, error) from error
+            if record.state == 'submitting':
                 self.journal.mark_unknown(row, evidence={'error': str(error)})
             raise MacroSendUnknownError('native_submission', error) from error
 
