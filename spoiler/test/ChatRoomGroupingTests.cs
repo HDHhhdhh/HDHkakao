@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.Serialization.Json;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Spoiler.Tests
@@ -32,7 +33,8 @@ namespace Spoiler.Tests
             Run("room metadata round-trips", MetadataSerialization);
             Run("saved room title keeps exact display characters", ExactSavedTitle);
             Run("renaming retains selection and chronology", RenameSelection);
-            Console.WriteLine(_failures == 0 ? "PASS: 18 chat room model scenarios" : "FAIL: " + _failures + " chat room model scenarios");
+            Run("encrypted account-scoped task handoff", TaskHandoff);
+            Console.WriteLine(_failures == 0 ? "PASS: 19 chat room model scenarios" : "FAIL: " + _failures + " chat room model scenarios");
             return _failures == 0 ? 0 : 1;
         }
 
@@ -46,6 +48,30 @@ namespace Spoiler.Tests
         {
             return new NotificationPreview { Id = id, ChatId = chatId, AuthorName = author, Sender = author,
                 RoomTitle = "수학 수업", Message = text, ReceivedAt = Anchor.AddMinutes(minutes) };
+        }
+
+        private static void TaskHandoff()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "SpoilerTaskTests-" + Guid.NewGuid().ToString("N"));
+            NotificationPreview request = Item("710", "520", "가", "보강\n가능할까요?", 0);
+            request.AccountId = "401";
+            try
+            {
+                bool rejected = false;
+                try { FollowUpExport.Save(root, "402", request.RoomTitle, request); }
+                catch (InvalidOperationException) { rejected = true; }
+                Check(rejected && !Directory.Exists(root));
+                string path = FollowUpExport.Save(root, "401", request.RoomTitle, request);
+                string duplicate = FollowUpExport.Save(root, "401", request.RoomTitle, request);
+                Check(duplicate == path && Directory.GetFiles(Path.GetDirectoryName(path)).Length == 1);
+                byte[] bytes = File.ReadAllBytes(path);
+                string json = Encoding.UTF8.GetString(ProtectedData.Unprotect(bytes, Encoding.UTF8.GetBytes("HDHkakao.Task.v1"), DataProtectionScope.CurrentUser));
+                IDictionary<string, object> task = (IDictionary<string, object>)LocoJson.Parse(json);
+                Check((string)task["account_id"] == "401" && (string)task["chat_id"] == "520" && (string)task["log_id"] == "710"
+                    && (string)task["text"] == request.Message && (string)task["title"] == request.RoomTitle
+                    && (string)task["category"] == "일정 문의" && DateTimeOffset.Parse((string)task["time"]).LocalDateTime == request.ReceivedAt);
+            }
+            finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
         }
 
         private static void Identity()

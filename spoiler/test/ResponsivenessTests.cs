@@ -45,6 +45,7 @@ namespace Spoiler.Tests
                     Run("queued account and closed-window boundaries", QueuedBoundaries);
                     Run("composer busy and focus controls", ComposerStates);
                     Run("same-account reconnect keeps drafts and filters", ReconnectPreservesWork);
+                    Run("local pending requests, disposition and draft expiry", PendingRequests);
                 }
                 Run("1000-message callback and settled-layout measurements", Benchmark);
                 Console.WriteLine("RESPONSIVENESS_CHECKS=" + _checks + " FAILURES=" + _failures + " BENCHMARK_ONLY=" + benchmarkOnly);
@@ -293,6 +294,57 @@ namespace Spoiler.Tests
                 Check(input.Text.Length == 0 && search.Text.Length == 0 && Items(window).Count == 0,
                     "A different account received the old draft or messages.");
                 Check(source.Calls == 0, "Refreshing the inbox sent a reply.");
+            }
+            finally { window.Close(); }
+        }
+
+        private static void PendingRequests()
+        {
+            FakeReplySource source = new FakeReplySource();
+            MainWindow window = Window(source);
+            try
+            {
+                DateTime at = DateTime.Now.AddMinutes(-4);
+                NotificationPreview question = RoomUiFixtures.Message("1", "101", "질문방", "가", "내일 보강 가능할까요?", at, false);
+                Seed(window, new[] {
+                    question, RoomUiFixtures.Message("2", "101", "질문방", "가", "감사합니다", at.AddSeconds(1), false),
+                    RoomUiFixtures.Message("3", "102", "입금방", "나", "입금했습니다.", at, false),
+                    RoomUiFixtures.Message("4", "103", "응답방", "다", "오늘 결석합니다", at, false),
+                    RoomUiFixtures.Message("5", "103", "응답방", "나", "알겠습니다", at.AddMinutes(1), true)
+                });
+                CheckBox filter = RoomUiFixtures.Find<CheckBox>(window, "PendingOnly");
+                ListBox rooms = RoomUiFixtures.Find<ListBox>(window, "RoomList");
+                RoomUiFixtures.Get<CheckBox>(window, "_hideMineCheckBox").IsChecked = false;
+                filter.IsChecked = true;
+                RoomUiFixtures.Pump(window);
+                Check(rooms.Items.Count == 1, "A receipt or hidden outgoing reply produced a pending request.");
+                Select(window, "101");
+                TextBlock preview = RoomUiFixtures.Find<TextBlock>(window, "TriagePreview");
+                Check(preview.Text.Contains("일정 문의") && preview.Text.Contains(at.ToString("HH:mm", CultureInfo.InvariantCulture))
+                    && preview.ToolTip.ToString().Contains(question.Message), "The pending request lacks its reason, time or original.");
+                ButtonBase handle = RoomUiFixtures.Find<ButtonBase>(window, "HandleRequest");
+                handle.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                RoomUiFixtures.Pump(window);
+                Check(rooms.Items.Count == 0 && question.ReplyHandled, "Marking did not remove the pending message.");
+                NotificationPreview renamed = RoomUiFixtures.Message(question.Id, "101", "같은 방", "가", question.Message, at, false);
+                Capture(window, renamed);
+                RoomUiFixtures.Pump(window);
+                Check(rooms.Items.Count == 0 && renamed.ReplyHandled, "Older metadata overwrote the local disposition.");
+                filter.IsChecked = false;
+                Select(window, "101");
+                Check(handle.Visibility == Visibility.Visible && handle.Content.ToString() == "처리 취소", "The disposition cannot be undone.");
+                handle.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                Check(!renamed.ReplyHandled, "Undo failed.");
+
+                TextBox input = RoomUiFixtures.Find<TextBox>(window, "ReplyInput");
+                input.Text = "보존할 초안";
+                RoomUiFixtures.Seed(window, new NotificationPreview[0]);
+                Check(input.Text == "", "A draft leaked into the empty state.");
+                Seed(window, new[] { question }); Select(window, "101");
+                Check(input.Text == "보존할 초안", "Retention evicted a non-empty draft.");
+                Check((bool)RoomUiFixtures.Invoke(window, "ClearDisplayedHistory"), "Offline history deletion failed.");
+                Seed(window, new[] { question }); Select(window, "101");
+                Check(input.Text == "" && source.Calls == 0, "Deleted draft reappeared or local triage sent a reply.");
             }
             finally { window.Close(); }
         }

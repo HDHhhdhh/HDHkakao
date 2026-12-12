@@ -97,6 +97,7 @@ export async function runConversationSync({ state, client, currentUserId, signal
   resolveAuthorName, resolveChatTitle, refreshChatTitles, discoverUnreadRooms } = {}) {
   if (!client || typeof client.getMessagePage !== 'function') return;
   let nextOffset = 0;
+  let discoveryIncomplete = false;
   while (!signal.aborted) {
     const started = Date.now();
     let discovery = null;
@@ -107,7 +108,16 @@ export async function runConversationSync({ state, client, currentUserId, signal
     }
     const snapshots = state.snapshot(maxMessages);
     const byChat = new Map(snapshots.map(snapshot => [snapshot.chatId, snapshot]));
+    if (!snapshots.length && discovery) {
+      // An empty inbox has no catch-up pass to report a failed room scan.
+      const incomplete = discovery.partial === true;
+      if (incomplete !== discoveryIncomplete) {
+        await emit({ type: 'status', status: incomplete ? 'discovery_incomplete' : 'discovery_recovered' });
+      }
+      discoveryIncomplete = incomplete;
+    }
     if (snapshots.length) {
+      discoveryIncomplete = false;
       const cycleController = new AbortController();
       const abortCycle = () => cycleController.abort();
       signal.addEventListener('abort', abortCycle, { once: true });

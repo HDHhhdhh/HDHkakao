@@ -384,6 +384,24 @@ namespace Spoiler
             }
         }
 
+        internal bool SetReplyHandled(string chatId, string logId, bool handled)
+        {
+            string room = CanonicalServerRoom(chatId);
+            if (room == null || string.IsNullOrWhiteSpace(logId)) return false;
+            lock (_gate)
+            {
+                if (_disposed || _loadError) return false;
+                InboxDocument next = CopyDocument();
+                Trim(next, Now());
+                NotificationPreview row = next.Messages.FirstOrDefault(item => !item.IsMine
+                    && item.Id == logId && CanonicalServerRoom(item.ChatId) == room);
+                if (row == null) return false;
+                if (row.ReplyHandled == handled) return true;
+                row.ReplyHandled = handled;
+                return Save(next);
+            }
+        }
+
         public bool ClearHistory()
         {
             lock (_gate)
@@ -565,7 +583,7 @@ namespace Spoiler
             return new NotificationPreview { Id = item.Id, Sender = item.Sender, Message = item.Message, ReceivedAt = item.ReceivedAt,
                 Source = item.Source, GroupKey = item.GroupKey, IsMine = item.IsMine, MessageType = item.MessageType,
                 ChatId = item.ChatId, RoomTitle = item.RoomTitle, RoomTitleSource = item.RoomTitleSource, AuthorName = item.AuthorName,
-                DemoAvatarResource = item.DemoAvatarResource, AccountId = _accountId };
+                DemoAvatarResource = item.DemoAvatarResource, AccountId = _accountId, ReplyHandled = item.ReplyHandled };
         }
 
         private sealed class RoomMemberProof

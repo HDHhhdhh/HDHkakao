@@ -12,6 +12,14 @@ namespace Spoiler
     public sealed partial class LocoMessageSource
     {
         public string CurrentAccountId { get { lock (_sync) { return _inboxAccountId; } } }
+        internal bool SetReplyHandled(string accountId, string chatId, string logId, bool handled)
+        {
+            lock (_sync)
+            {
+                return !_disposed && _inbox != null && _inboxAccountId == accountId
+                    && _inbox.SetReplyHandled(chatId, logId, handled);
+            }
+        }
         public IList<NotificationPreview> LoadStoredMessages()
         {
             LocoCredentials credentials = _vault.Load();
@@ -140,7 +148,15 @@ namespace Spoiler
         private void HandleStatus(LocoBridgeEvent bridgeEvent)
         {
             string status = (bridgeEvent.Status ?? bridgeEvent.State ?? bridgeEvent.Detail ?? string.Empty).ToLowerInvariant();
-            if (status.Contains("catchup_started"))
+            if (status == "discovery_incomplete")
+            {
+                RaiseState(CaptureState.Watching, "새 대화방 확인이 끝나지 않았어요 · 다음 조회 때 다시 확인해요");
+            }
+            else if (status == "discovery_recovered")
+            {
+                RaiseState(CaptureState.Watching, "새 대화방 확인 완료 · 메시지를 기다리는 중이에요");
+            }
+            else if (status.Contains("catchup_started"))
             {
                 RaiseState(CaptureState.Starting, "기록된 대화방의 연결 공백을 읽음 신호 없이 복구하는 중이에요");
             }

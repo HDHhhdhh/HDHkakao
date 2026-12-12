@@ -54,7 +54,12 @@ namespace Spoiler.Tests
                 }
                 if (state == "empty") fixtures = new List<NotificationPreview>();
                 RoomUiFixtures.Seed(window, fixtures);
-                if (state != "empty") RoomUiFixtures.SelectRoom(window, "101");
+                if (state == "triage")
+                {
+                    RoomUiFixtures.Find<CheckBox>(window, "PendingOnly").IsChecked = true;
+                    RoomUiFixtures.SelectRoom(window, "102");
+                }
+                else if (state != "empty") RoomUiFixtures.SelectRoom(window, "101");
                 TextBox input = RoomUiFixtures.Find<TextBox>(window, "ReplyInput");
                 ButtonBase send = RoomUiFixtures.Find<ButtonBase>(window, "SendReplyButton");
                 if (state == "failed" || state == "unknown" || state == "pending")

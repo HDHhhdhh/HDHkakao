@@ -377,6 +377,7 @@ if (-not $SkipTests) {
     & $compiler /nologo /target:exe /optimize+ /platform:x86 /utf8output ('/out:' + $roomModelTestOutput) `
         /main:Spoiler.Tests.ChatRoomGroupingTests $referenceArguments `
         (Join-Path $sourceDirectory 'Models.cs') (Join-Path $sourceDirectory 'ChatRoomGrouping.cs') `
+        (Join-Path $sourceDirectory 'ReplyTriage.cs') (Join-Path $sourceDirectory 'FollowUpExport.cs') (Join-Path $sourceDirectory 'LocoJson.cs') `
         (Join-Path $testDirectory 'ChatRoomGroupingTests.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Chat room model tests compilation failed.' }
     & $roomModelTestOutput

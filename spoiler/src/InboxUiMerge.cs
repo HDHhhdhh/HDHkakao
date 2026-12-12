@@ -57,7 +57,16 @@ namespace Spoiler
                 if (preview != null && !string.IsNullOrEmpty(preview.Id) && updatesById.TryGetValue(preview.Id, out candidates))
                 {
                     Entry item = Capture(preview, identities);
-                    if (candidates.Any(update => Matches(item, update))) continue;
+                    Entry replacement = candidates.FirstOrDefault(update => Matches(item, update));
+                    if (replacement != null)
+                    {
+                        // Queued metadata can predate a manual disposition. The
+                        // operator owns that bit for this exact retained row.
+                        if (item.Room != null && item.Room == replacement.Room && preview.AccountId == replacement.Preview.AccountId
+                            && !preview.IsMine && !replacement.Preview.IsMine)
+                            replacement.Preview.ReplyHandled = preview.ReplyHandled;
+                        continue;
+                    }
                 }
                 merged.Add(preview);
             }

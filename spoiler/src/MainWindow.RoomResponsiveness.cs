@@ -34,7 +34,7 @@ namespace Spoiler
         private string _renderedConversationKey;
         private int _renderedRecordsVersion = -1;
         private int _conversationRenderVersion;
-        private bool? _emptyTimeline;
+        private string _emptyTimeline;
         private DispatcherOperation _roomSearchOperation;
 
         private void ScheduleRoomSearch()
@@ -72,6 +72,12 @@ namespace Spoiler
                 _roomRecordSnapshots = _items.Select(item => new RoomRecordSnapshot(item)).ToList();
                 _roomProjectionGeneration = _uiGeneration;
                 _retainedRooms = ChatRoomGrouping.Build(_items);
+                _pendingRequests.Clear();
+                foreach (ChatRoom room in _retainedRooms)
+                {
+                    NotificationPreview request = ReplyTriage.Pending(room);
+                    if (request != null) _pendingRequests[room.Key] = request;
+                }
                 _retainedRoomKeys = new HashSet<string>(_retainedRooms.Select(room => room.Key), StringComparer.Ordinal);
                 foreach (string key in _roomRows.Keys.Where(key => !_retainedRoomKeys.Contains(key)).ToList()) _roomRows.Remove(key);
                 _filteredRooms = null;
@@ -173,16 +179,20 @@ namespace Spoiler
             if (room == null)
             {
                 bool inboxEmpty = _items.Count == 0;
-                if (!changed && _emptyTimeline == inboxEmpty) return false;
+                bool pending = _pendingOnly.IsChecked == true && !inboxEmpty;
+                string emptyTitle = inboxEmpty ? "아직 보관된 대화가 없어요" : pending ? "답장할 후보가 없어요" : "검색 결과가 없어요";
+                if (!changed && _emptyTimeline == emptyTitle) return false;
                 _listHost.Children.Clear();
                 _timelineVisuals.Clear();
                 _displayedMessages = new List<MessageVisualSnapshot>();
-                _emptyTimeline = inboxEmpty;
+                _emptyTimeline = emptyTitle;
                 StackPanel empty = new StackPanel { Margin = new Thickness(16, 70, 16, 16) };
-                TextBlock title = RoomText(inboxEmpty ? "아직 보관된 대화가 없어요" : "검색 결과가 없어요", Tokens.Room.Heading, Tokens.Palette.InkStrong);
+                TextBlock title = RoomText(emptyTitle, Tokens.Room.Heading, Tokens.Palette.InkStrong);
                 title.HorizontalAlignment = HorizontalAlignment.Center;
                 empty.Children.Add(title);
-                TextBlock detail = RoomText(inboxEmpty ? "태블릿 연결 후 받은 메시지가 대화방별로 나타납니다." : "검색어나 메시지 필터를 바꿔 주세요.", Tokens.Room.Body, Tokens.Palette.InkMuted);
+                TextBlock detail = RoomText(inboxEmpty ? "태블릿 연결 후 받은 메시지가 대화방별로 나타납니다."
+                    : pending ? "문구로 추린 결과입니다. 다른 대화도 보려면 ‘답장 필요’를 꺼 주세요."
+                    : "검색어나 메시지 필터를 바꿔 주세요.", Tokens.Room.Body, Tokens.Palette.InkMuted);
                 detail.TextWrapping = TextWrapping.Wrap;
                 detail.Margin = new Thickness(0, 10, 0, 0);
                 detail.TextAlignment = TextAlignment.Center;
@@ -279,6 +289,7 @@ namespace Spoiler
             _queriedRooms = null;
             _retainedRooms = new List<ChatRoom>();
             _retainedRoomKeys.Clear();
+            _pendingRequests.Clear();
             _roomRows.Clear();
             _timelineVisuals.Clear();
             _displayedMessages = new List<MessageVisualSnapshot>();
@@ -294,7 +305,7 @@ namespace Spoiler
             private readonly bool _null;
             private readonly string _id, _chatId, _roomTitle, _author, _sender, _message, _groupKey, _avatar, _account, _titleSource;
             private readonly DateTime _at;
-            private readonly bool _mine;
+            private readonly bool _mine, _handled;
             private readonly int _type;
             public RoomRecordSnapshot(NotificationPreview item)
             {
@@ -303,6 +314,7 @@ namespace Spoiler
                 _id = item.Id; _chatId = item.ChatId; _roomTitle = item.RoomTitle; _author = item.AuthorName; _sender = item.Sender;
                 _message = item.Message; _groupKey = item.GroupKey; _avatar = item.DemoAvatarResource; _account = item.AccountId;
                 _titleSource = item.RoomTitleSource; _at = item.ReceivedAt; _mine = item.IsMine; _type = item.MessageType;
+                _handled = item.ReplyHandled;
             }
             public bool Matches(NotificationPreview item)
             {
@@ -310,7 +322,7 @@ namespace Spoiler
                 return _id == item.Id && _chatId == item.ChatId && _roomTitle == item.RoomTitle && _author == item.AuthorName
                     && _sender == item.Sender && _message == item.Message && _groupKey == item.GroupKey && _avatar == item.DemoAvatarResource
                     && _account == item.AccountId && _titleSource == item.RoomTitleSource && _at == item.ReceivedAt
-                    && _mine == item.IsMine && _type == item.MessageType;
+                    && _mine == item.IsMine && _type == item.MessageType && _handled == item.ReplyHandled;
             }
         }
 

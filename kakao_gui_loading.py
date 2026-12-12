@@ -1,11 +1,17 @@
 """Read files and local reservation views without blocking the Tk owner."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from concurrent.futures import Future
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 import threading
-from tkinter import messagebox
+import tkinter as tk
+from tkinter import messagebox, ttk
 from typing import Any, Callable
+from kakao_gui_constants import CLEARABLE_RESULT_STATUSES
+from kakao_preflight import operation_block
+from kakao_run_journal import RecoveryRun, RunJournal
 
 
 @dataclass(frozen=True)
@@ -14,6 +20,71 @@ class _DocumentRead:
     path: Path
     read: Callable[[Path], Any]
     post: Callable[[str, Any], None]
+    journal: RunJournal | Future | None = None
+
+
+@dataclass(frozen=True)
+class RepeatDocument:
+    document: Any
+    previous: RecoveryRun
+
+
+def check_document_history(document, journal: RunJournal | None):
+    if journal is not None:
+        previous = journal.recent_identical_run(document.rows)
+        if previous is not None:
+            return RepeatDocument(document, previous)
+    return document
+
+
+def choose_repeat_action(parent, previous: RecoveryRun) -> str:
+    """Only explicit 'new' may admit the full file again. Closing is a cancellation."""
+    if previous.is_active:
+        messagebox.showwarning("같은 명단 실행 중", "이미 같은 명단을 처리하고 있습니다. 종료 후 다시 열어 주세요.", parent=parent)
+        return "cancel"
+    results = previous.results
+    pending = len(previous.pending_row_indexes) + sum(item["status"] == "stopped" for item in results)
+    retry = sum(item["status"] == "error" and item.get("retry_transport") == "macro" for item in results)
+    success = sum(item["status"] in CLEARABLE_RESULT_STATUSES for item in results)
+    unknown = sum(item["status"] == "unknown" for item in results)
+    transferred = sum(item["status"] == "transferred" for item in results)
+    other = len(previous.selected) - pending - retry - success - unknown - transferred
+    dialog = tk.Toplevel(parent)
+    dialog.title("같은 발송 명단 확인")
+    dialog.transient(parent)
+    dialog.resizable(False, False)
+    body = ttk.Frame(dialog, padding=18)
+    body.pack(fill="both", expand=True)
+    when = datetime.fromisoformat(previous.summary.created_at).astimezone().strftime("%m월 %d일 %H:%M")
+    ttk.Label(body, text=f"{when}에 같은 명단과 내용을 처리했습니다.").pack(anchor="w")
+    counts = f"성공 {success}건 · 확인 필요 {unknown}건 · 미시도 {pending}건 · 화면 재시도 {retry}건"
+    if transferred:
+        counts += f" · 후속 실행으로 넘긴 행 {transferred}건"
+    if other:
+        counts += f" · 기타 {other}건"
+    ttk.Label(body, text=counts).pack(anchor="w", pady=(6, 12))
+    ttk.Label(body, text="남은 행을 불러오면 성공·확인 필요 행은 제외됩니다.\n"
+              "전체 새 작업은 이미 처리한 대상에게도 다시 보낼 수 있습니다.").pack(anchor="w")
+    actions = ttk.Frame(body)
+    actions.pack(fill="x", pady=(16, 0))
+    choice = "cancel"
+
+    def choose(action: str) -> None:
+        nonlocal choice
+        choice = action
+        dialog.destroy()
+
+    if pending:
+        ttk.Button(actions, text=f"미시도 {pending}건만 불러오기", command=lambda: choose("remaining"),
+                   style="Accent.TButton").pack(side="left", padx=(0, 8))
+    if retry:
+        ttk.Button(actions, text=f"화면 재시도 {retry}건 불러오기", command=lambda: choose("retry")).pack(side="left", padx=(0, 8))
+    ttk.Button(actions, text="전체 새 작업", command=lambda: choose("new")).pack(side="left", padx=(0, 8))
+    ttk.Button(actions, text="취소", command=dialog.destroy).pack(side="right")
+    dialog.bind("<Escape>", lambda _event: dialog.destroy())
+    dialog.grab_set()
+    dialog.wait_window()
+    return choice
 
 
 def _read_document(request: _DocumentRead) -> None:
@@ -22,6 +93,12 @@ def _read_document(request: _DocumentRead) -> None:
     error = None
     try:
         document = request.read(request.path)
+        journal = request.journal
+        if isinstance(journal, Future):
+            journal = journal.result(timeout=30)
+        document = check_document_history(document, journal)
+    except TimeoutError:
+        error = "실행 기록 준비가 지연됩니다. 잠시 후 파일을 다시 열어 주세요."
     except Exception as exc:
         error = str(exc)
     request.post("document_load_result", (request.token, document, error))
@@ -62,16 +139,7 @@ class HubLoadingMixin:
     """
 
     def _document_read_blocked(self) -> bool:
-        state = self.__dict__
-        worker = state.get("worker")
-        return bool(
-            state.get("_close_requested")
-            or state.get("active_run") is not None
-            or (worker is not None and worker.is_alive())
-            or state.get("_auto_match_waiting_to_send")
-            or state.get("_active_send_preparation_token") is not None
-            or state.get("_send_preflight_active")
-        )
+        return bool(operation_block(self.__dict__))
 
     def _set_document_read_state(self, loading: bool) -> None:
         self._document_loading = loading
@@ -89,7 +157,8 @@ class HubLoadingMixin:
             return False
         token = int(self.__dict__.get("_document_load_generation", 0)) + 1
         self._document_load_generation = token
-        request = _DocumentRead(token, Path(path), self._read_document, self.post)
+        journal = self.__dict__.get("_journal_future" if self.__dict__.get("_journal_loading") else "run_journal")
+        request = _DocumentRead(token, Path(path), self._read_document, self.post, journal)
         self._set_document_read_state(True)
         self.status_var.set(f"파일 읽는 중 · {request.path.name}")
         if self.__dict__.get("_document_load_active_token") is not None:
@@ -142,6 +211,24 @@ class HubLoadingMixin:
             self.log("오류", f"파일을 읽지 못했습니다: {error}")
             self.status_var.set("파일 읽기 실패 · 기존 미리보기 유지")
             return
+        self.review_file_document(document, token)
+
+    def review_file_document(self, document, token: int | None = None) -> None:
+        if isinstance(document, RepeatDocument):
+            action = choose_repeat_action(self, document.previous)
+            if self._document_read_blocked() or (token is not None and token != self._document_load_generation):
+                return
+            if action in {"remaining", "retry"}:
+                # Keep the chosen file as the reload source even if it was moved or renamed.
+                recovery = replace(document.previous, source_path=str(document.document.source_path))
+                if self.restore_run_preview(recovery, retry_only=action == "retry"):
+                    self.start_at_var.set(1)
+                    self.refresh_primary_action_visual()
+                return
+            if action != "new":
+                self.status_var.set("명단 불러오기 취소 · 기존 미리보기 유지")
+                return
+            document = document.document
         self.apply_loaded_document(document)
 
     def request_schedule_capacity_refresh(self, manual: bool = False) -> bool:

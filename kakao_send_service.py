@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from kakao_schedule_journal import reservation_key
+from kakao_schedule_plan import SchedulePause
 import time
 import math
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable
@@ -69,6 +70,8 @@ class SendRunRequest:
     recovery_of: str | None = None
     recovery_rows: tuple[tuple[int, int], ...] = ()
     recovery_sources: tuple[tuple[int, str, int], ...] = ()
+    schedule_pause: SchedulePause = field(default_factory=SchedulePause, compare=False, repr=False)
+    work_plan_id: str = ""
 
 
 def preserve_macro_retry_queue(
@@ -508,6 +511,8 @@ class SendService:
         if native_rows:
             native_schedule = self.ports.native_schedule_factory(options, context)
             context.register_finalizer(native_schedule.close)
+            if request.schedule_pause.reviewed is not None:
+                native_schedule.reviewed_changes = request.schedule_pause.reviewed
             context.emit('status', '카카오톡 예약 슬롯·이전 등록 기록 확인 중')
             try:
                 native_schedule.prepare_batch(native_rows)
@@ -539,7 +544,12 @@ class SendService:
             )
             context.emit("row", (row_index, "중지"))
 
+        registered = 0
+        registration_seconds = 0.0
+        pending_registrations = len(native_rows) - len(unresolved_schedule_keys) - len(accepted_schedule_keys)
         for done_count, (row_index, row) in enumerate(selected, start=1):
+            if native_rows:
+                request.schedule_pause.wait_at_boundary(context)
             scheduled_at = scheduled_for(row)
             scheduled_at_text = format_schedule_datetime(scheduled_at)
             use_direct = row_uses_direct_send(row, scheduled_at, request.direct_enabled)
@@ -638,6 +648,10 @@ class SendService:
                 action_label = '기존 예약 확인 중'
             elif scheduled_at is not None:
                 action_label = '카카오 예약 등록 중'
+                if registered:
+                    seconds = math.ceil(registration_seconds / registered * (pending_registrations - registered))
+                    minutes, seconds = divmod(max(0, seconds), 60)
+                    action_label += f' · 예약 약 {minutes}분 {seconds}초 남음 ·'
             else:
                 action_label = '화면 발송 중'
             context.emit("status", f"{action_label} {percent}%")
@@ -689,8 +703,11 @@ class SendService:
                         registration = native_schedule.result(replace(row, scheduled_at=scheduled_at))
                     else:
                         context.mark_attempt(row_index, "scheduled")
+                        registration_started = self.ports.monotonic()
                         registration = (native_schedule.register(replace(row, scheduled_at=scheduled_at)) if native_schedule is not None
                                         else self.ports.send_scheduled_one(pyautogui, config, row, options, scheduled_at))
+                        registration_seconds += self.ports.monotonic() - registration_started
+                        registered += 1
                     verified = type(registration) is ScheduleRegistrationResult and registration.verified is True
                     acknowledged = native_schedule is not None and type(registration) is ScheduleRegistrationResult and registration.acknowledged is True
                     status = "scheduled" if verified else ("schedule_acknowledged" if acknowledged else "unknown")
@@ -740,6 +757,12 @@ class SendService:
                     fatal_error = True
                     context.emit("log", ("예약 확인 필요", "예약 목록 확인 전에는 다시 등록하지 마세요. 나머지 미시도 행은 [실행 기록]에서 이어서 진행할 수 있습니다."))
                     break
+                check_focus = getattr(native_schedule, "focus_left_kakao", None)
+                if (scheduled_at is not None and not reuse_schedule_receipt and done_count < total
+                        and request.schedule_pause.pause_on_focus_loss and callable(check_focus)
+                        and check_focus() is True):
+                    request.schedule_pause.requested.set()
+                    context.emit("log", ("예약 일시정지", "다른 창으로 전환돼 다음 행에서 멈춥니다."))
             except RunJournalError:
                 # A missing durable result after dispatch must remain unknown.
                 # Never turn a storage failure into a retryable transport error.

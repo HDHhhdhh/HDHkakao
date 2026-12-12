@@ -151,7 +151,8 @@ def test_validated_selection_launches_one_worker_without_confirmation_or_countdo
         due = (datetime.now() + timedelta(days=1)).replace(minute=15, second=0, microsecond=0)
         app.rows = [MessageRow(2, "fixture", "synthetic message", scheduled_at=due)]
         selected = list(enumerate(app.rows))
-        with patch("kakao_sender_gui.messagebox.askyesno") as confirm, patch("threading.Thread") as worker:
+        with patch("kakao_sender_gui.select_schedule_batch", return_value=selected), \
+                patch("kakao_sender_gui.messagebox.askyesno") as confirm, patch("threading.Thread") as worker:
             app.start_sending_after_preflight(selected)
             app.start_sending_after_preflight(selected)
         confirm.assert_not_called()

@@ -12,7 +12,7 @@ from kakao_sender import MessageRow, load_messages, parse_attachment_paths, pars
 
 @dataclass(frozen=True)
 class PreviewDocument:
-    source_path: Path
+    source_path: Path | None
     rows: tuple[MessageRow, ...]
 
 

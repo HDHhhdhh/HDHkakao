@@ -11,6 +11,7 @@ from typing import Any, NamedTuple
 import tkinter as tk
 from tkinter import messagebox, ttk
 from kakao_send_service import row_uses_direct_send
+from kakao_preflight import ManualSendScope
 from kakao_mapping_policy import ManualChatCandidate, normalize_chat_match_name, confirmed_peer_name, confirmed_chat_label, is_confirmed_mapping_label, is_one_to_one_direct_chat, positive_numeric_chat_id, merge_chat_snapshots, unique_blank_memo_chat_id, reconcile_chat_mappings, manual_chat_candidates, apply_manual_chat_mapping, unverified_alias_mapping_names, resolve_chat_mapping, preserve_guarded_mapping_labels
 from kakao_chat_catalog import MAX_PC_CHAT_CATALOG_IDS, discover_pc_chat_catalog_ids
 from kakao_pc_lease import pc_kakao_ui_lease
@@ -1814,10 +1815,14 @@ class HubChatMatchingMixin:
         *,
         target_names: Iterable[Any] | None = None,
         on_close: Callable[[], None] | None = None,
+        send_scope: ManualSendScope | None = None,
     ) -> None:
         """Show a modal, explicit target-to-room chooser for unresolved rows."""
 
         snapshot = tuple(dict(chat) for chat in latest_chats if isinstance(chat, Mapping))
+        if send_scope is not None:
+            # A refresh can also change the status of a previously verified name.
+            target_names = send_scope.direct_names
         target_scope = (
             unique_chat_names(self.rows)
             if target_names is None
@@ -1829,8 +1834,16 @@ class HubChatMatchingMixin:
                 )
             )
         )
+
+        def request_current() -> bool:
+            return not self.__dict__.get("_close_requested") and (
+                send_scope is None or send_scope.token is self.__dict__.get("_active_send_preparation_token")
+            )
+
+        if not request_current():
+            return
         unresolved = self.manual_mapping_unresolved_names(snapshot, target_names=target_scope)
-        if not unresolved:
+        if not unresolved and send_scope is None:
             messagebox.showinfo("수동 매칭", "현재 대상이 최신 1:1 상태로 확인되었습니다.")
             if on_close is not None:
                 on_close()
@@ -1861,7 +1874,7 @@ class HubChatMatchingMixin:
         controls.columnconfigure(1, weight=1)
         controls.columnconfigure(3, weight=1)
         ttk.Label(controls, text="미연결/재확인 대상").grid(row=0, column=0, sticky="w", padx=(0, 6))
-        target_var = tk.StringVar(value=unresolved[0])
+        target_var = tk.StringVar(value=unresolved[0] if unresolved else "")
         target_combo = ttk.Combobox(
             controls,
             textvariable=target_var,
@@ -1906,7 +1919,8 @@ class HubChatMatchingMixin:
         ).grid(row=5, column=0, sticky="w", padx=16, pady=(8, 4))
 
         candidates_by_item: dict[str, ManualChatCandidate] = {}
-        continuation_fired = False
+        proceed_button = None
+        displayed_unresolved = unresolved
         candidate_generation = 0
         candidate_after_id: str | None = None
         candidate_loading = False
@@ -2034,23 +2048,69 @@ class HubChatMatchingMixin:
         def search_candidates(*_args: Any) -> None:
             schedule_candidates(120)
 
-        def close_dialog(*, continue_flow: bool = True) -> None:
-            nonlocal continuation_fired
+        def close_dialog() -> None:
+            if not dialog.winfo_exists():
+                return
             cancel_candidate_callback()
-            if dialog.winfo_exists():
-                dialog.destroy()
-            if continue_flow and on_close is not None and not continuation_fired:
-                continuation_fired = True
+            dialog.destroy()
+
+        def dismiss() -> None:
+            if not dialog.winfo_exists():
+                return
+            close_dialog()
+            if not request_current():
+                return
+            if send_scope is not None:
+                self.stop_sending()
+            elif on_close is not None:
                 on_close()
 
+        def proceed() -> None:
+            if not dialog.winfo_exists() or validation_active or not request_current():
+                return
+            if send_scope is None:
+                return
+            if displayed_unresolved != current_unresolved():
+                update_targets()
+                return
+            if not send_scope.remaining_count(displayed_unresolved):
+                return
+            close_dialog()
+            if on_close is not None:
+                on_close()
+
+        def update_proceed(remaining: tuple[str, ...]) -> None:
+            nonlocal displayed_unresolved
+            if proceed_button is None or send_scope is None:
+                return
+            displayed_unresolved = remaining
+            count = send_scope.remaining_count(remaining)
+            proceed_button.configure(text=f"확인된 {count}건만 발송" if remaining else f"{count}건 발송")
+            proceed_button.state(["!disabled"] if count and not validation_active else ["disabled"])
+
         def refresh_snapshot() -> None:
-            close_dialog(continue_flow=False)
-            self.after_idle(
-                lambda: self.open_manual_chat_mapping(
-                    target_names=target_scope,
-                    on_close=on_close,
-                )
-            )
+            if validation_active or not request_current():
+                return
+            set_validation_state(True)
+            candidate_status_var.set("최신 채팅방을 확인하는 중…")
+
+            def refreshed(success: bool) -> None:
+                nonlocal snapshot
+                if not dialog.winfo_exists() or not request_current():
+                    return
+                set_validation_state(False)
+                if not success:
+                    candidate_tree.delete(*candidate_tree.get_children())
+                    target_combo.configure(state="disabled")
+                    filter_entry.state(["disabled"])
+                    pc_find_button.state(["disabled"])
+                    connect_button.state(["disabled"])
+                    candidate_status_var.set("채팅방 조회 실패 · 목록을 다시 새로고침하세요.")
+                    return
+                snapshot = tuple(dict(chat) for chat in self._latest_chat_snapshot)
+                update_targets()
+
+            self.request_auto_chat_matches(target_scope, reason="manual_picker", on_complete=refreshed)
 
         def find_selected_target_on_pc() -> None:
             target = target_var.get().strip()
@@ -2081,9 +2141,14 @@ class HubChatMatchingMixin:
                 return
 
             previous_snapshot = tuple(snapshot)
-            close_dialog(continue_flow=False)
+            close_dialog()
+            lookup_finished = False
 
             def show_after_pc_lookup(success: bool) -> None:
+                nonlocal lookup_finished
+                if lookup_finished or not request_current():
+                    return
+                lookup_finished = True
                 latest = (
                     tuple(
                         dict(chat)
@@ -2102,6 +2167,7 @@ class HubChatMatchingMixin:
                     latest,
                     target_names=target_scope,
                     on_close=on_close,
+                    send_scope=send_scope,
                 )
 
             requested = self.request_manual_pc_target_lookup(
@@ -2109,14 +2175,8 @@ class HubChatMatchingMixin:
                 pc_config,
                 on_complete=show_after_pc_lookup,
             )
-            if not requested:
-                self.after_idle(
-                    lambda: self.show_manual_chat_mapping_dialog(
-                        previous_snapshot,
-                        target_names=target_scope,
-                        on_close=on_close,
-                    )
-                )
+            if not requested and not lookup_finished:
+                self.after_idle(lambda: show_after_pc_lookup(False))
 
         def set_validation_state(active: bool) -> None:
             nonlocal validation_active
@@ -2129,18 +2189,28 @@ class HubChatMatchingMixin:
             refresh_button.state(["disabled"] if active else ["!disabled"])
             pc_find_button.state(["disabled"] if active else ["!disabled"])
             connect_button.state(["disabled"] if active or candidate_loading else ["!disabled"])
+            if proceed_button is not None:
+                proceed_button.state(["disabled"])
 
-        def finish_successful_connection(target: str, candidate: ManualChatCandidate) -> None:
-            self.status_var.set(f"수동 매칭 저장 완료 · {target} → {candidate.label}")
-            self.log("수동 매칭", f"{target} → {candidate.label} 연결을 저장했습니다.")
+        def update_targets() -> None:
             remaining = current_unresolved()
+            update_proceed(remaining)
             if not remaining:
+                if proceed_button is not None:
+                    target_var.set("")
+                    target_combo.configure(values=(), state="disabled")
+                    candidate_tree.delete(*candidate_tree.get_children())
+                    filter_entry.state(["disabled"])
+                    connect_button.state(["disabled"])
+                    pc_find_button.state(["disabled"])
+                    candidate_status_var.set("연결 완료 · 발송 버튼으로 진행하거나 닫아서 취소하세요.")
+                    return
                 messagebox.showinfo(
                     "수동 매칭",
                     "현재 파일의 미연결/재확인 대상을 모두 처리했습니다.",
                     parent=dialog,
                 )
-                close_dialog()
+                dismiss()
                 return
             target_combo.configure(values=remaining)
             target_var.set(remaining[0])
@@ -2196,7 +2266,7 @@ class HubChatMatchingMixin:
 
             def apply_after_refresh(refreshed: bool) -> None:
                 nonlocal snapshot
-                if not dialog.winfo_exists():
+                if not dialog.winfo_exists() or not request_current():
                     return
                 set_validation_state(False)
                 if not refreshed:
@@ -2251,7 +2321,9 @@ class HubChatMatchingMixin:
                     messagebox.showerror("수동 매칭 실패", error, parent=dialog)
                     rebuild_candidates()
                     return
-                finish_successful_connection(target, fresh_candidate)
+                self.status_var.set(f"수동 매칭 저장 완료 · {target} → {fresh_candidate.label}")
+                self.log("수동 매칭", f"{target} → {fresh_candidate.label} 연결을 저장했습니다.")
+                update_targets()
 
             requested = self.request_auto_chat_matches(
                 target_scope,
@@ -2277,13 +2349,20 @@ class HubChatMatchingMixin:
             command=find_selected_target_on_pc,
         )
         pc_find_button.pack(side="left", padx=(8, 0))
-        ttk.Button(buttons, text="닫기", command=close_dialog).pack(side="right")
+        ttk.Button(buttons, text="닫기", command=dismiss).pack(side="right")
+        if send_scope is not None:
+            proceed_button = ttk.Button(buttons, command=proceed, style="Accent.TButton")
+            proceed_button.pack(side="right", padx=(0, 8))
+            update_proceed(unresolved)
         connect_button = ttk.Button(buttons, text="선택 연결", command=connect_selected, style="Accent.TButton")
         connect_button.pack(side="right", padx=(0, 8))
 
         target_combo.bind("<<ComboboxSelected>>", rebuild_candidates)
         filter_var.trace_add("write", search_candidates)
-        dialog.protocol("WM_DELETE_WINDOW", close_dialog)
+        dialog.protocol("WM_DELETE_WINDOW", dismiss)
         dialog.bind("<Destroy>", lambda event: cancel_candidate_callback() if event.widget is dialog else None, add="+")
-        rebuild_candidates()
-        target_combo.focus_set()
+        if unresolved:
+            rebuild_candidates()
+            target_combo.focus_set()
+        else:
+            update_targets()

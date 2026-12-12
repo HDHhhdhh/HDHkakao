@@ -7,11 +7,13 @@ import json
 import os
 import queue
 import re
+import sqlite3
 import threading
 import time
 import traceback
 import uuid
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -30,6 +32,9 @@ from kakao_app_paths import SCHEDULE_JOURNAL_PATH
 from kakao_schedule_capacity import ScheduleCapacity
 from kakao_schedule_journal import ScheduleJournal
 from kakao_schedule_session import NativeScheduleSession
+from kakao_schedule_controls import start_schedule_controls, select_schedule_batch, toggle_schedule_pause
+from kakao_gui_work import show_board
+from kakao_work import WorkStore, WorkError, current_account
 from kakao_ui_dpi import initialize_dpi_awareness
 
 from kakao_send_service import (
@@ -108,7 +113,8 @@ from kakao_file_drop import (
     validated_attachment_paths,
 )
 from kakao_delivery import delivery_route, delivery_routes, route_summary, progress_summary
-from kakao_gui_loading import HubLoadingMixin
+from kakao_gui_loading import HubLoadingMixin, check_document_history
+from kakao_preflight import ManualSendScope, action_block_reason
 from kakao_gui_exports import HubExportsMixin
 from kakao_pc_lease import PC_KAKAO_UI_LOCK, pc_kakao_ui_lease, PcUiLeaseCancelled
 from kakao_run_journal import RunJournal, RunJournalError
@@ -454,6 +460,7 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         self._last_run_sources_by_number: dict[int, tuple[str, int]] = {}
         self._journal_error: str | None = None
         self._journal_loading = True
+        self._journal_future = Future()
         self.run_journal: RunJournal | None = None
         self.active_run: SendRunSupervisor | None = None
         # Compatibility view for code that only needs the current cancellation
@@ -613,6 +620,9 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
             self.handle_run_journal_ready((None, "실행 기록 점검을 시작하지 못했습니다."))
 
     def handle_run_journal_ready(self, payload) -> None:
+        future = self.__dict__.get("_journal_future")
+        if future is not None and not future.done():
+            future.set_result(payload[0])
         if self._close_requested:
             return
         self.run_journal, self._journal_error = payload
@@ -649,48 +659,7 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         ).measure("수신자 미리보기") + 6
 
     def action_block(self, action: str, selected=()) -> str:
-        state = self.__dict__
-        worker = state.get("worker")
-        if state.get("_close_requested"):
-            return "종료 중"
-        if state.get("active_run") is not None or (worker is not None and worker.is_alive()):
-            return "실행 중"
-        if state.get("_auto_match_waiting_to_send") or state.get("_send_preflight_active"):
-            return "발송 확인 중"
-        if action == "open":
-            return ""
-        if action == "diagnostics":
-            return "대상 확인 중" if state.get("_auto_match_loading") else ""
-        if state.get("_document_loading"):
-            return "파일 읽는 중"
-        if action in {"mode", "edit"}:
-            return ""
-        if action in {"mapping", "register"}:
-            if state.get("_auto_match_loading") or state.get("_diagnostic_busy"):
-                return "채팅방 확인 중"
-            if action == "mapping" and not state.get("rows"):
-                return "발송 목록 필요"
-            return ""
-        if state.get("_journal_loading"):
-            return "실행 기록 준비 중"
-        if action == "retry":
-            if state.get("_journal_error"):
-                return "실행 기록 확인 필요"
-            return "" if selected else "2차 전송 대상 없음"
-        if state.get("_restored_retry_only"):
-            return "2차 전송 대상"
-        if state.get("_journal_error"):
-            return "실행 기록 확인 필요"
-        if not selected:
-            return "발송 대상 없음"
-        if any(state.get(flag) for flag in ("_diagnostic_busy", "_auto_match_loading", "_file_match_failed")) and self.direct_names_for_selected(selected):
-            if state.get("_diagnostic_busy"):
-                return "연결 점검 중"
-            if state.get("_auto_match_loading"):
-                return "대상 확인 중"
-            if state.get("_file_match_failed"):
-                return "자동 매칭 다시 실행"
-        return ""
+        return action_block_reason(self.__dict__, action, selected, lambda rows: self.direct_names_for_selected(rows))
 
     def refresh_primary_action_visual(self, *_trace_args: str) -> None:
         state = self.__dict__
@@ -1030,7 +999,11 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         self.screen_use_state_label = KoreanLabel(screen_guard, textvariable=self.screen_use_state_var, style="ScreenIdle.TLabel", anchor="w", wraplength=700)
         self.screen_use_state_label.grid(row=0, column=0, sticky="ew", padx=(0, 8))
         self.screen_use_stop_button = ttk.Button(screen_guard, text="화면 사용 중단", command=self.request_screen_use_stop, style="Danger.TButton")
-        self.screen_use_stop_button.grid(row=0, column=1, sticky="e")
+        self.schedule_pause_button = ttk.Button(screen_guard, text="예약 일시정지", state="disabled",
+                                                command=lambda: toggle_schedule_pause(self), style="Compact.TButton")
+        self.schedule_pause_button.grid(row=0, column=1, sticky="e", padx=(0, 6))
+        self.schedule_pause_button.grid_remove()
+        self.screen_use_stop_button.grid(row=0, column=2, sticky="e")
         self.screen_use_stop_button.state(["disabled"])
         log_header = ttk.Frame(log_frame, style="Surface.TFrame")
         self.log_header_frame = log_header
@@ -1244,6 +1217,11 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         run_menu.add_command(label="직접 실패 2차 전송", command=self.retry_failed_rows)
         run_menu.add_command(label="즉시 중지", command=self.stop_sending)
         menubar.add_cascade(label="작업", menu=run_menu)
+
+        board_menu = tk.Menu(menubar, tearoff=False)
+        for tab, label in enumerate(("남은 업무", "학생·보호자", "명단 만들기")):
+            board_menu.add_command(label=label, command=lambda tab=tab: show_board(self, tab))
+        menubar.add_cascade(label="업무", menu=board_menu)
 
         help_menu = tk.Menu(menubar, tearoff=False)
         help_menu.add_command(label="도움말", command=self.show_help)
@@ -1661,18 +1639,21 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         """Synchronous compatibility entry; UI commands use request_document_load."""
         if self.document_change_locked():
             return
+        if self.__dict__.get("_journal_loading"):
+            self.request_document_load(candidate_path)
+            return
         self.cancel_document_load()
         path = candidate_path or self.file_path
         if not path:
             messagebox.showinfo("파일 선택", "먼저 CSV 또는 XLSX 파일을 선택해 주세요.")
             return
         try:
-            document = self._read_document(path)
+            document = check_document_history(self._read_document(path), self.__dict__.get("run_journal"))
         except Exception as exc:
             messagebox.showerror("파일 읽기 실패", str(exc))
             self.log("오류", f"파일을 읽지 못했습니다: {exc}")
             return
-        self.apply_loaded_document(document)
+        self.review_file_document(document)
 
     def _read_document(self, path: Path):
         return load_document(path, loader=load_messages)
@@ -1699,13 +1680,14 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
             stop.state(["!disabled"] if locked else ["disabled"])
         self.refresh_primary_action_visual()
 
-    def apply_loaded_document(self, document) -> None:
+    def apply_loaded_document(self, document, *, work_plan=None) -> None:
         """Commit one completed read on the Tk thread without reading again."""
+        self._work_plan_id = work_plan.key if work_plan else ""
         self.cancel_auto_chat_matches()
         self._pending_file_match = None
         self._file_match_failed = False
         self.file_path = document.source_path
-        self.file_var.set(str(self.file_path))
+        self.file_var.set("업무 · " + work_plan.title if work_plan else str(self.file_path))
         self.rows = list(document.rows)
         self._restored_retry_only = False
         self._recovery_of = None
@@ -1726,7 +1708,8 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
             status.set("명단을 불러왔습니다.")
         scheduled_count = sum(1 for row in self.rows if row.scheduled_at is not None)
         schedule_note = f", 예약 {scheduled_count}건" if scheduled_count else ""
-        self.log("확인", f"{self.file_path.name} 파일에서 {len(self.rows)}건{schedule_note}을 불러왔습니다.")
+        source = "업무 명단" if work_plan else f"{self.file_path.name} 파일"
+        self.log("확인", f"{source}에서 {len(self.rows)}건{schedule_note}을 불러왔습니다.")
         if bool(self.direct_enabled_var.get()):
             names = self.direct_names_for_selected(list(enumerate(self.rows)))
             if names:
@@ -2422,6 +2405,9 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
     def add_preview_row(self) -> str | None:
         if self.preview_edit_locked():
             return "break"
+        if self.__dict__.get("_work_plan_id"):
+            self.status_var.set("업무 명단에 새 대상을 추가하려면 [업무 → 명단 만들기]를 이용하세요.")
+            return "break"
         self.push_undo_snapshot()
         attachments = shared_attachment_paths(self.rows) or ()
         self.rows.append(MessageRow(self.next_preview_row_number(), "", "", attachments))
@@ -2431,6 +2417,9 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
 
     def duplicate_selected_rows(self) -> str | None:
         if self.preview_edit_locked():
+            return "break"
+        if self.__dict__.get("_work_plan_id"):
+            self.status_var.set("업무 명단의 행은 중복 발송을 막기 위해 복제할 수 없습니다.")
             return "break"
         indexes = self.selected_row_indexes()
         if not indexes:
@@ -2505,6 +2494,11 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         except (ValueError, csv.Error) as exc:
             messagebox.showwarning("붙여넣기", str(exc))
             return "break"
+        if self.__dict__.get("_work_plan_id") and (
+                len(candidate) != len(self.rows) or any(a.chat_name != b.chat_name
+                                                        for a, b in zip(self.rows, candidate))):
+            self.status_var.set("업무 명단의 수신자는 [업무 → 남은 업무 → 대상 지정]에서 변경하세요.")
+            return "break"
         if count:
             self.push_undo_snapshot()
             self.rows = candidate
@@ -2526,6 +2520,9 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         if not column_id:
             column_id = "#2"
         if not item_id or column_id not in {"#2", "#3", "#5"}:
+            return "break"
+        if column_id == "#2" and self.__dict__.get("_work_plan_id"):
+            self.status_var.set("업무 명단의 수신자는 [업무 → 남은 업무 → 대상 지정]에서 변경하세요.")
             return "break"
         bbox = self.tree.bbox(item_id, column_id)
         if not bbox:
@@ -2642,6 +2639,8 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         ttk.Label(dialog, text=f"원본 행: {row.row_number}").grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(14, 8))
         ttk.Label(dialog, text="대화명").grid(row=1, column=0, sticky="w", padx=14, pady=8)
         chat_entry = ttk.Entry(dialog, textvariable=chat_var)
+        if self.__dict__.get("_work_plan_id"):
+            chat_entry.configure(state="readonly")
         chat_entry.grid(row=1, column=1, sticky="ew", padx=(0, 14), pady=8)
         ttk.Label(dialog, text="예약일시").grid(row=2, column=0, sticky="w", padx=14, pady=8)
         schedule_frame = ttk.Frame(dialog)
@@ -3055,6 +3054,7 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
             self.show_manual_chat_mapping_dialog(
                 snapshot,
                 target_names=unresolved,
+                send_scope=ManualSendScope(preparation_token, tuple(row for _, row in selected), tuple(direct_names)),
                 on_close=lambda selected=selected, token=preparation_token: self.continue_start_after_manual_mapping(
                     selected, preparation_token=token,
                 ),
@@ -3133,6 +3133,11 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
             self.status_var.set("발송 취소")
             self.run_row_indexes = None
             return
+        if send_mode == "normal":
+            selected = select_schedule_batch(self, selected, fallback_schedule)
+            if not selected:
+                self.run_row_indexes = None
+                return
         self.run_row_indexes = [index for index, _ in selected]
         if any(schedule_datetime_for_row(row, fallback_schedule) is None and not row_uses_direct_send(row, None, direct_enabled)
                for _, row in selected):
@@ -3151,6 +3156,9 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
             if send_mode == "normal" and schedule_datetime_for_row(row, request.common_schedule) is not None
         }
         self._active_send_mode = send_mode
+        if self._active_preview_schedule_indexes and "schedule_pause_button" in self.__dict__:
+            self.schedule_pause_button.grid()
+        start_schedule_controls(self, request)
         self.stop_event = supervisor.cancel_event
         self.results = []
         self._progress_results = {}
@@ -3386,6 +3394,7 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
             blocked_direct_names=tuple(str(name).strip() for name in blocked_direct_names if str(name).strip()),
             send_mode=send_mode,
             source_path=str(self.file_path) if self.__dict__.get("file_path") else None,
+            work_plan_id=self.__dict__.get("_work_plan_id", ""),
             recovery_of=self.__dict__.get("_recovery_of"),
             recovery_rows=tuple((i, sources[row.row_number][1]) for i, row in selected
                                 if row.row_number in sources and sources[row.row_number][0] == self.__dict__.get("_recovery_of")),
@@ -3442,16 +3451,36 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
         run = supervisor or SendRunSupervisor(lambda event: self.post("run_event", event))
         journal = self.__dict__.get("run_journal")
         journal_run = None
+        work_store = None
 
         def perform_work(context: SendRunContext) -> None:
-            nonlocal journal_run
+            nonlocal journal_run, work_store
             if self.__dict__.get("_journal_error"):
                 raise RunJournalError(self._journal_error)
+            stored_rows = tuple((i, replace(row, scheduled_at=(None if request.send_mode == "macro_retry"
+                else schedule_datetime_for_row(row, request.common_schedule)))) for i, row in request.selected)
+            if request.work_plan_id:
+                if journal is None:
+                    raise RunJournalError("실행 기록을 준비한 뒤 업무 발송을 다시 시도하세요.")
+                try:
+                    account = current_account((request.direct_config or {}).get("credential_vault"))
+                    work_store = WorkStore(account)
+                    plan = work_store.get_plan(request.work_plan_id)
+                    work_store.reconcile(plan, journal)
+                    # A row excluded by the matching dialog never reaches a transport.
+                    # Leave it pending and keep its originally approved room unchanged.
+                    excluded = {normalize_chat_match_name(name) for name in request.blocked_direct_names}
+                    work_rows = tuple((i, row) for i, row in stored_rows if not (
+                        row_uses_direct_send(row, row.scheduled_at, request.direct_enabled)
+                        and normalize_chat_match_name(row.chat_name) in excluded))
+                    plan.validate_selection(work_rows, dict(request.chat_mappings))
+                except WorkError as exc:
+                    context.emit("error", str(exc))
+                    raise
             if journal is not None:
-                stored_rows = tuple((i, replace(row, scheduled_at=(None if request.send_mode == "macro_retry"
-                    else schedule_datetime_for_row(row, request.common_schedule)))) for i, row in request.selected)
                 journal_run = journal.begin_run(str(context.run_id), stored_rows, source_path=request.source_path,
                     metadata={"send_mode": request.send_mode, "direct_enabled": request.direct_enabled,
+                              "work_plan_id": request.work_plan_id,
                               "common_schedule": format_schedule_datetime(request.common_schedule),
                               "recovery_of": request.recovery_of,
                               "recovery_row_indexes": {str(new): old for new, old in request.recovery_rows},
@@ -3465,6 +3494,8 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
                         raise
                 context.observe_attempts(attempt_observed)
                 context.emit("journal_started", tuple((i, row.row_number) for i, row in request.selected))
+                if work_store is not None and work_rows:
+                    work_store.bind_run(request.work_plan_id, str(context.run_id), work_rows, dict(request.chat_mappings))
 
             def result_observed(record: Mapping[str, Any]) -> None:
                 if journal_run is not None:
@@ -3527,6 +3558,11 @@ class KakaoSenderApp(HubChatMatchingMixin, HubRunFeedbackMixin, HubRunPanelsMixi
                     except RunJournalError:
                         context.emit("journal_error", "실행 기록의 종료 상태를 저장하지 못했습니다. 앱을 다시 시작한 뒤 [실행 기록]에서 처리 결과를 확인하세요.")
                         raise
+                    if work_store is not None:
+                        try:
+                            work_store.reconcile(work_store.get_plan(request.work_plan_id), journal)
+                        except (WorkError, RunJournalError, OSError, sqlite3.Error):
+                            context.emit("log", ("업무", "발송 기록을 저장했습니다. 업무에서 새로고침해 처리 상태를 다시 확인하세요."))
         return run.run(work)
 
     def _send_worker_impl(self, request: SendRunRequest, context: SendRunContext) -> None:

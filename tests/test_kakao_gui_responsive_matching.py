@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import kakao_gui_matching as matching
 from kakao_sender import MessageRow
+from kakao_sender_gui import KakaoSenderApp
 
 
 class Var:
@@ -189,6 +190,83 @@ class ResponsiveMatchingTests(unittest.TestCase):
         dialog.drain()
         self.assertEqual(len(tree.rows), 420)
         self.assertFalse(connect.disabled)
+
+    def open_during_send(self):
+        self.enterContext(patch("kakao_sender_gui.ttk", SimpleNamespace(Button=Mock)))
+        app = KakaoSenderApp.__new__(KakaoSenderApp)
+        app.rows = [MessageRow(2, "synthetic-0", "first"), MessageRow(3, "synthetic-1", "second")]
+        app.direct_mappings, app.direct_mapping_labels = {"synthetic-0": "101"}, {"101": "synthetic-0"}
+        app._latest_chat_snapshot = verified_rooms(1)
+        app.status_var = Var()
+        app.log = Mock()
+        app._auto_match_loading = False
+        app._auto_match_waiting_to_send = True
+        app._active_send_preparation_token = object()
+        app._auto_match_generation = 0
+        app.set_attachment_edit_state = Mock()
+        app.stop_button = Mock()
+        app.start_button = Mock()
+        app.direct_names_for_selected = lambda _: ("synthetic-0", "synthetic-1")
+        app.request_auto_chat_matches = Mock(return_value=True)
+        app.start_sending_after_preflight = Mock()
+        with patch("kakao_sender_gui.KakaoSenderApp.refresh_primary_action_visual"):
+            app.continue_start_after_auto_match(list(enumerate(app.rows)), True,
+                                                preparation_token=app._active_send_preparation_token)
+        dialog = next(w for w in self.widgets if w.kind == "Toplevel")
+        buttons = {w.options["text"]: w for w in self.widgets if w.kind == "Button"}
+        return app, dialog, buttons
+
+    def test_send_chooser_close_cancels_instead_of_sending_the_matched_subset(self):
+        for via_x in (True, False):
+            self.widgets.clear()
+            app, dialog, buttons = self.open_during_send()
+            close = dialog.protocols["WM_DELETE_WINDOW"] if via_x else buttons["닫기"].options["command"]
+            with patch("kakao_sender_gui.KakaoSenderApp.refresh_primary_action_visual"):
+                close()
+            self.assertFalse(dialog.alive)
+            self.assertFalse(app._auto_match_waiting_to_send)
+            self.assertIsNone(app._active_send_preparation_token)
+            app.start_sending_after_preflight.assert_not_called()
+
+    def test_send_chooser_explicit_partial_submit_once(self):
+        app, dialog, buttons = self.open_during_send()
+        proceed = buttons["확인된 1건만 발송"].options["command"]
+        with patch("kakao_sender_gui.KakaoSenderApp.refresh_primary_action_visual"):
+            proceed()
+            proceed()
+        self.assertFalse(dialog.alive)
+        app.start_sending_after_preflight.assert_called_once_with(
+            list(enumerate(app.rows)), blocked_direct_names=("synthetic-1",))
+
+    def test_send_chooser_refresh_stays_in_dialog_and_never_sends_on_its_own(self):
+        app, dialog, buttons = self.open_during_send()
+        refresh = buttons["목록 새로고침"].options["command"]
+        proceed = buttons["확인된 1건만 발송"]
+        refresh()
+        self.assertTrue(dialog.alive)
+        self.assertTrue(proceed.disabled)
+        self.assertEqual(app.request_auto_chat_matches.call_args.kwargs["reason"], "manual_picker")
+        self.assertEqual(app.request_auto_chat_matches.call_args.args[0], ("synthetic-0", "synthetic-1"))
+        app.request_auto_chat_matches.call_args.kwargs["on_complete"](False)
+        self.assertFalse(buttons["목록 새로고침"].disabled)
+        refresh()
+        app.direct_mappings["synthetic-1"] = "102"
+        app.direct_mapping_labels["102"] = "synthetic-1"
+        app._latest_chat_snapshot = verified_rooms(2)
+        app.request_auto_chat_matches.call_args.kwargs["on_complete"](True)
+        self.assertTrue(dialog.alive)
+        self.assertFalse(proceed.disabled)
+        self.assertEqual(proceed.options["text"], "2건 발송")
+        app.start_sending_after_preflight.assert_not_called()
+
+    def test_send_chooser_recomputes_subset_if_verified_name_changes_before_click(self):
+        app, dialog, buttons = self.open_during_send()
+        proceed = buttons["확인된 1건만 발송"]
+        app.direct_mappings.clear()
+        proceed.options["command"]()
+        self.assertTrue(dialog.alive)
+        self.assertTrue(proceed.disabled)
+        app.start_sending_after_preflight.assert_not_called()
 
     def test_fast_typing_runs_one_debounced_search_for_latest_text(self):
         with patch.object(matching, "manual_chat_candidates", wraps=matching.manual_chat_candidates) as build:

@@ -6,6 +6,28 @@ import { createConversationSyncState, runConversationSync } from '../src/convers
 const body = (chatId, logId, author = 222) => ({ chat_id: chatId, log_id: String(logId), author_id: author,
   message: 'synthetic-' + logId, message_type: 1, sent_at: 1790733600 + Number(logId), author_name: 'synthetic' });
 
+test('an empty inbox reports discovery failure and clears it after a successful scan', async () => {
+  const controller = new AbortController();
+  const statuses = [];
+  let attempts = 0;
+  const deadline = setTimeout(() => controller.abort(), 6000);
+  try {
+    await runConversationSync({
+      state: createConversationSyncState([]), signal: controller.signal, intervalMs: 1,
+      client: { getMessagePage: () => assert.fail('empty inbox must not request any history') },
+      discoverUnreadRooms: async () => {
+        if (++attempts === 1) throw Error('synthetic discovery timeout');
+        return { partial: false, discovered: 0 };
+      },
+      emit: async event => {
+        statuses.push(event.status);
+        if (event.status === 'discovery_recovered') controller.abort();
+      },
+    });
+    assert.deepEqual(statuses, ['discovery_incomplete', 'discovery_recovered']);
+  } finally { clearTimeout(deadline); }
+});
+
 async function cycles({ state, pages, stopAfter = 1, maxMessages = 500, intervalMs = 1 }) {
   const events = [], messages = [], calls = [], forbidden = [];
   const controller = new AbortController();

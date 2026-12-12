@@ -92,7 +92,19 @@ namespace Spoiler
             searchArea.Children.Add(search);
             _roomCount = RoomText("대화방", Tokens.Room.Metadata, Tokens.Palette.InkMuted);
             _roomCount.Margin = new Thickness(0, 10, 0, 0);
-            searchArea.Children.Add(_roomCount);
+            DockPanel filters = new DockPanel();
+            _pendingOnly = new CheckBox {
+                Name = "PendingOnly", Content = "답장 필요", FontSize = Tokens.Room.Metadata,
+                Margin = new Thickness(4, 10, 0, 0), VerticalAlignment = VerticalAlignment.Center,
+                Foreground = Tokens.Brush(Tokens.Palette.Ink),
+                ToolTip = "내 마지막 메시지 이후에 도착한 질문·요청과 출결 관련 문구를 이 PC에서 찾습니다. 처리한 메시지는 제외합니다."
+            };
+            _pendingOnly.Checked += delegate { RenderRooms(false); };
+            _pendingOnly.Unchecked += delegate { RenderRooms(false); };
+            DockPanel.SetDock(_pendingOnly, Dock.Right);
+            filters.Children.Add(_pendingOnly);
+            filters.Children.Add(_roomCount);
+            searchArea.Children.Add(filters);
             Grid.SetRow(searchArea, 1);
             sidebar.Children.Add(searchArea);
 
@@ -159,6 +171,7 @@ namespace Spoiler
             Grid.SetColumn(controls, 1);
             toolbar.Children.Add(controls);
             info.Children.Add(toolbar);
+            info.Children.Add(BuildTriageBar());
             header.Child = info;
             _sectionHeading = header;
             pane.Children.Add(header);

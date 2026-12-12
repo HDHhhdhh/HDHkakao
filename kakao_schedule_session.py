@@ -5,9 +5,12 @@ import threading
 from kakao_mapping_policy import resolve_chat_mapping
 
 from kakao_schedule_capacity import ScheduleCapacity
-from kakao_schedule_journal import ScheduleJournal, reservation_key
+from kakao_schedule_evidence import begin_evidence, clear_evidence, expire_evidence
+from kakao_schedule_journal import ScheduleJournal, ScheduleJournalError, reservation_key
+from kakao_schedule_plan import plan_registrations
 from kakao_sender import (ScheduleRegistrationResult, ScheduleNotSubmittedError, ScheduleDraftConflictError,
-                          MacroSendUnknownError, MacroSendCancelled, validate_schedule_row)
+                          MacroSendUnknownError, MacroSendCancelled, validate_schedule_row,
+                          get_foreground_window_handle, get_window_process_id, is_kakao_process_id)
 
 
 class NativeScheduleSession:
@@ -26,7 +29,15 @@ class NativeScheduleSession:
         self.rows = []
         self.unresolved_keys = frozenset()
         self.accepted_keys = frozenset()
+        self.reviewed_changes = None
         self._cleanup_error = ''
+
+    def focus_left_kakao(self):
+        # No key capture. Check the foreground owner only after successful cleanup.
+        if self.driver_factory is not None:
+            return False
+        foreground = get_window_process_id(get_foreground_window_handle())
+        return bool(foreground) and not is_kakao_process_id(foreground)
 
     @property
     def driver(self):
@@ -35,6 +46,7 @@ class NativeScheduleSession:
             if factory is None:
                 from kakao_native_schedule import NativeScheduleDriver
                 factory = NativeScheduleDriver
+                expire_evidence(self.output)
             options = {"cancel_event": self.cancel_event}
             if self.chat_mappings:
                 options["known_chat_ids"] = tuple(self.chat_mappings.values())
@@ -76,6 +88,11 @@ class NativeScheduleSession:
             self.capacity.release_claim(reservation_key(row))
         self.refresh_capacity()
         self.capacity.ensure_capacity(len(pending), self.clock())
+        if self.reviewed_changes is not None:
+            plan = plan_registrations(enumerate(pending), self.journal.records(), self.chat_mappings,
+                                      available=len(pending), now=self.clock())
+            if any(change.pair not in self.reviewed_changes for change in plan.changes):
+                raise ScheduleJournalError("점검 중 다른 예약이 추가됐습니다. 발송 시작을 눌러 차이를 다시 확인하세요.")
         if pending:
             self.driver.check_no_open_draft()
         self.initialized = True
@@ -99,12 +116,16 @@ class NativeScheduleSession:
         if self._cleanup_error:
             raise ScheduleNotSubmittedError('native_cleanup', RuntimeError(self._cleanup_error))
         claimed = False
+        evidence = None
         try:
             if not self.initialized:
                 raise RuntimeError('예약 묶음의 사전 검사를 먼저 수행해야 합니다.')
             self.journal.assert_safe_to_submit(row)
             self.capacity.ensure_capacity(1, self.clock())
             chat_id = resolve_chat_mapping(self.chat_mappings, row.chat_name)
+            if self.driver_factory is None:
+                evidence = begin_evidence(self.output)
+                self.driver.output = evidence
             chat, form, image = (self.driver.prepare(row, expected_chat_id=chat_id) if chat_id
                                  else self.driver.prepare(row))
             self.check()
@@ -117,6 +138,8 @@ class NativeScheduleSession:
             self.publish_capacity()
             self.check()
             self.driver.close_registered_chat(chat, expected_chat_name=row.chat_name)
+            if evidence is not None:
+                clear_evidence(evidence)
             return result
         except BaseException as error:
             record = self.journal.get(row)
@@ -145,6 +168,9 @@ class NativeScheduleSession:
             if record.state == 'submitting':
                 self.journal.mark_unknown(row, evidence={'error': str(error)})
             raise MacroSendUnknownError('native_submission', error) from error
+        finally:
+            if evidence is not None and self._driver is not None:
+                self._driver.output = self.output
 
     def close(self):
         if self._driver is not None:

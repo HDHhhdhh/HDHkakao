@@ -12,7 +12,7 @@ import os
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -59,7 +59,7 @@ class _PayloadProtection:
 _METADATA_KEYS = frozenset({
     "send_mode", "direct_enabled", "common_schedule", "routes", "source_kind",
     "parent_run_id", "recovery_of", "continue_on_error", "confirm_each",
-    "recovery_row_indexes", "recovery_sources",
+    "recovery_row_indexes", "recovery_sources", "work_plan_id",
 })
 _SECRET_KEY_PARTS = ("password", "credential", "token", "secret", "cookie", "authorization")
 
@@ -507,6 +507,24 @@ class RunJournal:
                 SELECT runs.*, (SELECT COUNT(*) FROM results WHERE results.run_id=runs.run_id) AS result_count
                 FROM runs ORDER BY created_at DESC, run_id
             """)]
+
+    def recent_identical_run(self, rows: Sequence[MessageRow]) -> RecoveryRun | None:
+        """Find a recent run with exactly the same ordered document, independent of filename."""
+        if not rows or all(row.scheduled_at is not None for row in rows):
+            # Reservations already have their own persistent, per-row admission check.
+            return None
+        fingerprint = hashlib.sha256(_json([_serialize_row(i, row) for i, row in enumerate(rows)])).hexdigest()
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+        with self._connection() as db:
+            matches = db.execute(
+                "SELECT run_id FROM runs WHERE fingerprint=? AND created_at>=? ORDER BY created_at DESC, rowid DESC",
+                (fingerprint, cutoff),
+            ).fetchall()
+        for match in matches:
+            previous = self.load_recovery(match["run_id"])
+            if previous.is_active or previous.results:
+                return previous
+        return None
 
     def list_recoverable_runs(self) -> list[RunSummary]:
         recoverable = []

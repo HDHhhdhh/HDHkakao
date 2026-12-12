@@ -336,7 +336,7 @@ namespace Spoiler.Tests
                 send.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent)); RoomUiFixtures.Pump(window);
                 Check(source.Calls == 1, "Repeated clicks issued a duplicate reply.");
                 source.Complete(ReplySendStatus.Failed); RoomUiFixtures.WaitForReply(window);
-                Check(input.Text == "테스트 답장\n둘째 줄" && feedback.Text.Length > 0, "A failed send erased its draft or omitted feedback.");
+                Check(input.Text == "테스트 답장\n둘째 줄" && RoomUiFixtures.OriginalText(feedback).Contains("전송에 실패했습니다."), "A failed send erased its draft or omitted the reply error.");
                 Check(RoomUiFixtures.Get<List<NotificationPreview>>(window, "_items").Count == originalCount,
                     "A failed send was displayed as a delivered local message.");
                 send.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent)); RoomUiFixtures.Pump(window);

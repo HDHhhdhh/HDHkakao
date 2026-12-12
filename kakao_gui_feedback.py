@@ -544,6 +544,10 @@ class HubRunFeedbackMixin:
 
 
     def restore_send_controls(self) -> None:
+        from kakao_schedule_controls import finish_schedule_controls
+        finish_schedule_controls(self)
+        if "schedule_pause_button" in self.__dict__:
+            self.schedule_pause_button.grid_remove()
         if "action_hint_var" in self.__dict__:
             self.set_attachment_edit_state(False)
             self.__dict__.pop("_primary_action_appearance", None)

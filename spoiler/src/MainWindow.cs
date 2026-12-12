@@ -1153,7 +1153,7 @@ namespace Spoiler
             if (_connectionReloading) return;
             MessageBoxResult answer = MessageBox.Show(
                 this,
-                "Spoiler에 암호화해 둔 메시지 기록을 모두 지울까요?\n카카오톡의 원본 대화에는 영향을 주지 않습니다.",
+                "Spoiler의 메시지 기록, 답장 초안과 처리 표시를 모두 지울까요?\n카카오톡의 원본 대화와 KakaoSender에 추가한 업무는 유지합니다.",
                 "기록 지우기",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Question);

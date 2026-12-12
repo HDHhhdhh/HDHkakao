@@ -44,9 +44,10 @@ namespace Spoiler.Tests
                 Run("history anchors rewind retained bodies but respect deletion", ConversationAnchors);
                 Run("unseen unread range survives restart without inventing body progress", UnreadRecoveryRestart);
                 Run("clear suppresses pending unread restoration", ClearUnreadRecovery);
+                Run("reply disposition is bound to the exact retained incoming message", ReplyDisposition);
             }
             finally { try { Directory.Delete(_root, true); } catch { } }
-            Console.WriteLine(_failures == 0 ? "PASS: inbox store tests (22 scenarios)" : "FAIL: inbox store scenarios=" + _failures);
+            Console.WriteLine(_failures == 0 ? "PASS: inbox store tests (23 scenarios)" : "FAIL: inbox store scenarios=" + _failures);
             return _failures == 0 ? 0 : 1;
         }
 
@@ -66,6 +67,28 @@ namespace Spoiler.Tests
         {
             MessageCatchUpCursor cursor = store.GetCatchUpCursors(512).FirstOrDefault(item => item.ChatId == chatId);
             return cursor == null ? null : cursor.LogId;
+        }
+
+        private static void ReplyDisposition()
+        {
+            string directory = Area("disposition");
+            using (InboxStore store = new InboxStore(directory, "123"))
+            {
+                Check(store.CommitMessage(RoomMessage("202", "500", "222"), "202", "222", true).Saved);
+                Check(store.CommitMessage(RoomMessage("202", "501", "123"), "202", "123", true).Saved);
+                Check(!store.SetReplyHandled("203", "500", true));
+                Check(!store.SetReplyHandled("202", "501", true));
+                Check(store.SetReplyHandled("202", "500", true));
+            }
+            using (InboxStore other = new InboxStore(directory, "124")) Check(other.LoadMessages().Count == 0);
+            using (InboxStore restored = new InboxStore(directory, "123"))
+            {
+                Check(restored.LoadMessages().Single(row => row.ReplyHandled).Id == "500");
+                Check(restored.SetReplyHandled("202", "500", false));
+                Check(!restored.LoadMessages().Any(row => row.ReplyHandled));
+                Check(restored.ClearHistory());
+                Check(!restored.SetReplyHandled("202", "500", true));
+            }
         }
 
         private static void UnreadRecoveryRestart()

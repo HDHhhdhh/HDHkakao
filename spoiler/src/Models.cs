@@ -56,6 +56,10 @@ namespace Spoiler
         [DataMember(Order = 12, EmitDefaultValue = false)]
         public string RoomTitleSource { get; set; }
 
+        // Local operator state, kept only as long as this encrypted inbox row.
+        [DataMember(Order = 13, EmitDefaultValue = false)]
+        public bool ReplyHandled { get; set; }
+
         [IgnoreDataMember]
         public string DemoAvatarResource { get; set; }
 

@@ -105,13 +105,22 @@ class ScheduleCapacity:
                             len(active & (claims.keys() - submitted.keys())),
                             len(due) - used, len(active & uncertain))
 
-    def view(self, now=None):
+    def snapshot(self, now=None):
+        """Return totals, receipts and reclaimable claims in one read transaction."""
         now = _time(now or datetime.now())
         with self.journal.slot_accounting() as (db, records):
             value = self._read(db)
             if value is None:
                 raise CapacityError('예약 슬롯 기록이 없어 새 등록을 시작하지 않습니다.')
-            return self._view(value, records, now)
+            # Preview only. The worker still acquires the UI lease and checks
+            # each receipt before it can reclaim this exact row's slot.
+            reclaimable = frozenset(record.key for record in records if record.safe_to_submit
+                                    and record.key in value['claims']
+                                    and datetime.fromisoformat(value['claims'][record.key]) > now)
+            return self._view(value, records, now), records, reclaimable
+
+    def view(self, now=None):
+        return self.snapshot(now)[0]
 
     @staticmethod
     def _ensure(view, additional):

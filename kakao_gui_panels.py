@@ -116,6 +116,7 @@ class HubRunPanelsMixin:
         self.run_row_indexes = None
         self.undo_stack = []
         self._recovery_of = recovery.run_id
+        self._work_plan_id = getattr(recovery, "metadata", {}).get("work_plan_id", "")
         self._recovery_sources_by_number = {row.row_number: (recovery.run_id, old) for old, row in selected}
         self._recovery_retry_records_by_number = {self.rows[r["row_index"]].row_number: dict(r) for r in self.results}
         self._last_run_sources_by_number = {}
